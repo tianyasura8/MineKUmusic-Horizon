@@ -4,7 +4,7 @@
 - Licence: code GPL-3.0-only / icon original artwork for this port / Inter fonts OFL (not bundled) -> publishable (GPL-3.0-only with source, copyright and notices)
 - Horizon pin: c666da0ce8ba97d5542e9d321d40f9df10455e29 (Minecraft `26.3`, mixins `4b21053b491513f3991272cca1898e39889de06c`)
 - Shape: native (`side = "client"`, `capabilities = ["registries"]`, source `.hmod` package)
-- Scope of this version (0.1.0 stage-2 skeleton): project scaffolding, non-blocking worker/IPC infrastructure, byte-compatible configuration persistence, key binding, custom payload channel declarations and an interactive test settings screen.
+- Scope of this version: stage-2 scaffolding plus Stage 3 module **M1** (core data models, queue semantics, party track codec, config runtime sync and the full LRC/YRC/KRC/QRC lyric parsing/timing engine).
 
 Evidence tags: `observed:` (read from upstream source or running behaviour), `data:` (upstream config/protocol data formats), `docs:` (SDK source or documentation). No row is marked `done` because no row has yet been proven through `FakeHost` hook tests or a real game session (`played:`).
 
@@ -19,13 +19,13 @@ Evidence tags: `observed:` (read from upstream source or running behaviour), `da
 | B5 | Config sanitisation and persistence safety: NaN rejection, int truncation/clamp, `#RRGGBB` uppercase, atomic `.tmp` rename, skip unchanged writes, fallback on corrupt file | `data:` upstream Gson handling and defaults; corrupt files must not crash the client | `src/config/store.rs`, `src/config/catalog.rs` | rule:corrupt_file_falls_back_to_defaults_and_can_be_overwritten rule:atomic_save_skips_unchanged_and_reloads_values rule:float_sanitizer_rejects_nan_and_clamps rule:parses_upstream_supported_formats | coded |
 | B6 | Module toggle state semantics (`setEnabled` fires only on change; saved tree vs defaults at tick 3; 40-tick save check with debounce) | `observed:` upstream `Module` toggle and config load timing | `src/module_state.rs`, `src/lib.rs` | rule:enabled_setter_fires_only_on_change_like_upstream rule:fresh_vs_saved_tree_apply_rules_match_upstream | coded |
 | B7 | Interactive stage-2 test settings panel with animated hover and toggle interpolation (not the final `MusicScreen`) | `assumed:` temporary scaffold UI for testing tick/render/input/save pipeline before stage 3 replaces it with the real player UI | `src/ui/mod.rs` `mod_screen` + `DrawContext` | rule:layout_rows_do_not_overlap_and_buttons_stay_inside_panel rule:visual_state_converges_smoothly_toward_toggle_targets | adapted |
-| B8 | Core data model (Song, SearchResult, Playlist, LyricLine, quality enums, module state) ported 1:1 from `common/core` | `data:` upstream `common/core` models and JSON serialisation | planned `src/model/` | | todo |
+| B8 | Core data model (`Track`/`NeteaseTrack` with simpleSong/cloud parsing, `Playlist`, `Artist`, `MusicSource`, `AudioQuality` fallback chains, `stable_id`, `hash33`, queue state machine, party track codec, config runtime hot-sync snapshot, scoped track load progress) ported 1:1 | `data:` upstream `SourceModels.kt`, `AudioQuality.kt`, `NeteaseTrack.kt`, `MusicPlayer.kt`, `PartyTrackCodec.kt`, `TrackLoadProgress.kt` | `src/music/model.rs`, `queue.rs`, `party_codec.rs`, `quality.rs`, `settings.rs`, `track_progress.rs` | rule:netease_json_standard_and_simple_song_cloud_parsing rule:party_rejects_malformed_identifiers_and_negative_duration rule:queue_insert_next_dedups_and_keeps_current_position rule:settings_snapshot_tracks_config_tree_changes_and_revision rule:scoped_progress_restores_after_nested_and_panic_and_is_thread_local | coded |
 | B9 | NetEase Cloud Music API: search, song detail, song URL, lyrics, login (QR code via ZXing-equivalent `qrcode` matrix), cookie persistence, weapi/eapi crypto | `observed:` upstream `common/sources` NetEase provider and AES/RSA weapi signing | planned `src/sources/netease.rs` on `src/workers.rs` (ureq) | | todo |
 | B10 | QQ Music API: search, stream URL, lyrics, auth/cookie handling | `observed:` upstream `common/sources` QQ provider | planned `src/sources/qq.rs` on `src/workers.rs` (ureq) | | todo |
 | B11 | Kugou Music API: search, stream URL, lyrics, signing | `observed:` upstream `common/sources` Kugou provider | planned `src/sources/kugou.rs` on `src/workers.rs` (ureq) | | todo |
 | B12 | Audio decoding (MP3, FLAC, Ogg/Vorbis), HTTP streaming with cache and prefetch, non-blocking playback, seek, pause/resume, volume | `observed:` upstream jlayer / jorbis / FlacReader audio pipeline | Symphonia sub-crates (mp3/flac/ogg/vorbis) + `cpal` 0.16 dedicated output stream; planned `src/audio/` | | todo |
 | B13 | DSP chain: 10-band equaliser, playback speed/pitch, ambience, room reverb, audio visualiser spectrum data | `observed:` upstream audio processing settings and spectrum visualiser | planned `src/audio/dsp.rs` pure-Rust DSP with rule tests | | todo |
-| B14 | Lyrics engine: LRC, YRC, QRC, KRC parsing, word-by-word karaoke timing, translation lines, offset adjustment | `data:` upstream lyric parsers and timestamps | planned `src/lyrics/` parser with rule tests | | todo |
+| B14 | Lyrics engine: LRC, YRC (with drift repair), KRC (XOR+zlib+type1 translation), QRC (upstream non-standard DES+zlib+XML entities) parsing, translation alignment, CJK/fullwidth `LyricSplit` line splitting, per-character timing for karaoke/word-pop, binary-search current line. Offline fetch orchestration (HTTP endpoints & cloud lookup fallback) belongs to M2 source APIs; rendering/offset hooks belong to M5 | `data:` upstream `LyricsProvider.kt`, `SourceLyrics.kt`, `NeteaseLyrics.kt`, `KugouLyrics.kt`, `QqLyrics.kt`, `LyricsModule.kt` (`splitWords`/`charTimes`) | `src/lyric/` (`mod`, `lrc`, `yrc`, `krc`, `qrc`, `netease_json`, `split`, `timing`) | rule:lrc_multi_tags_fractions_credits_and_sorting rule:repair_yrc_switches_to_lrc_after_three_drifted_lines rule:krc_decodes_words_and_type1_translation rule:qrc_encrypt_decrypt_roundtrip_with_custom_des_and_xml rule:cjk_lrc_splits_only_between_cjk_or_fullwidth_space rule:char_times_yrc_uses_real_word_starts_and_lrc_estimates rule:lyrics_filters_placeholder_and_index_at_binary_search | coded |
 | B15 | Full `MusicScreen` UI: all pages (home, search, playlists, song list, lyrics detail, settings, party, QR login), layout and all animations, transitions, glass blur | `observed:` upstream `common/ui` screens and animations (largest UI surface) | `mod_screen` + `DrawContext` (`fill`/`quad`/`text`/`translate`/`rotate_about`/`scale`) + `apply_screen_blur` + background Stack Blur covers | | todo |
 | B16 | HUD elements: Dynamic Island (灵动岛), side lyrics, Song Card, 3D world-projected lyrics with album cover glow | `observed:` upstream HUD modules and 3D world lyric projection | Hooks HUD/render hooks + `project` + `mod_image` (or fallback cover-colour gradient outside world / outside single-atlas budget) | | todo |
 | B17 | Server-wide music channel (`dangomusic:channel`) client: DGMS framing, request queue, vote/skip, play follow server stream, server kick/invalid data safety | `data:` upstream `common/protocol` and server plugin framing (AllMusic lineage) | `src/network/` codec + `play_raw` / `send_payload_to_server` + `client_packet` | | todo |
@@ -45,6 +45,7 @@ Evidence tags: `observed:` (read from upstream source or running behaviour), `da
 | `qrcode` 0.14.1 | QR login matrix (replaces ZXing; no Java AWT image needed) | Pure matrix, rendered by UI; `default-features = false` |
 | `png` 0.18.1 / `zune-jpeg` 0.4.21 | Album cover image decoding for UI and blur | Pure Rust, version aligned with Horizon lock |
 | `url` 2.5.9 / `percent-encoding` 2.3.2 | Query encoding and URL parsing | Pure Rust, version aligned with Horizon lock |
+| `miniz_oxide` 0.9.1 (`default-features = false`, `with-alloc` only) | Bounded zlib decompression for KRC and QRC lyrics (2 MiB output cap, zip-bomb safe) | Pure Rust, exact version already in lock; only default `with-alloc` feature enabled, no game dependency features added |
 
 ## API gaps
 
@@ -60,12 +61,12 @@ Only builds that were checked.
 
 | Build | `check` and `fits` | Tests | Played |
 |---|---|---|---|
-| Horizon `c666da0ce8ba97d5542e9d321d40f9df10455e29` (MC 26.3) | `cargo horizon-mod build` + `check` on stage-2 `.hmod` | `cargo test --lib` 30 passed | Not played yet (native mod built into game via launcher) |
+| Horizon `c666da0ce8ba97d5542e9d321d40f9df10455e29` (MC 26.3) | `cargo horizon-mod build` (native `libmod_minekumusic.so` built) + `check` pass | `cargo test --lib` 68 passed | Not played yet (native mod built into game via launcher) |
 
 ## Debt
 
 | What | What goes wrong if nobody returns to it |
 |---|---|
 | B7 test panel is a scaffold, not `MusicScreen` | Players opening `M` see the stage-2 test panel instead of the music player until B15 lands |
-| All B8–B20 rows are `todo` | Mod installs and runs config/channels/keybinding, but cannot search, decode, stream or play music yet |
+| B9–B13 and B15–B20 rows are still `todo` (M2+ source APIs, audio decode/DSP, network sync, full UI) | Models and offline lyric parsing exist (B8, B14 `coded`), but mod still cannot search, fetch streams, decode or play music yet |
 | Nothing has been played in a running Horizon client | Hooks, `play_raw` server handshake and UI rendering are proven by unit tests / compiler only, not by a live game session |

@@ -13,6 +13,8 @@ pub enum Error {
     Protocol(String),
     Network(String),
     Audio(String),
+    Decode(String),
+    SourceAccess(String),
     InvalidArgument(String),
     ChannelClosed,
     QueueFull,
@@ -45,6 +47,14 @@ impl Error {
     pub fn audio(msg: impl Into<String>) -> Self {
         Error::Audio(msg.into())
     }
+
+    pub fn decode(msg: impl Into<String>) -> Self {
+        Error::Decode(msg.into())
+    }
+
+    pub fn source_access(msg: impl Into<String>) -> Self {
+        Error::SourceAccess(msg.into())
+    }
 }
 
 impl fmt::Display for Error {
@@ -56,6 +66,8 @@ impl fmt::Display for Error {
             Error::Protocol(msg) => write!(f, "protocol error: {msg}"),
             Error::Network(msg) => write!(f, "network error: {msg}"),
             Error::Audio(msg) => write!(f, "audio error: {msg}"),
+            Error::Decode(msg) => write!(f, "decode error: {msg}"),
+            Error::SourceAccess(msg) => write!(f, "source access error: {msg}"),
             Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
             Error::ChannelClosed => write!(f, "message channel closed"),
             Error::QueueFull => write!(f, "background task queue is full"),

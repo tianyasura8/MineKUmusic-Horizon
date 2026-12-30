@@ -9,13 +9,23 @@
 //!   85 个 `@ModuleValue` 设置项的类型/范围清洗、`.tmp` 原子写盘与文本去重跳过；
 //! - 可通过点击实时切换模块开关、带平滑动画的 `Mod Screen` 骨架界面，以及原版 BGM 联动钩子。
 //!
-//! 业务模块（网易云/QQ/酷狗 API、Symphonia 解码、cpal 输出、DSP、协议 21 字节重组、完整多页面 UI 与 3D 歌词）
-//! 在阶段三按确认的路线图逐模块接入。
+//! 阶段三 M1 已完成（`music` / `lyric` 模块）：
+//! - 跨音源 `Track`（含网易云 simpleSong/ar/dt 云盘兼容解析）、`Playlist`、`Artist`、`MusicSource`、音质降档链；
+//! - `stable_id`（SHA-256）与 `hash33`（UTF-16 码元）与上游一致；派对曲目安全编解码（长度/ID 校验）；
+//! - 队列状态机（`insertNext`/`enqueue`/`growQueue`/取模循环）与配置运行时热同步快照；
+//! - 完整歌词引擎：LRC / YRC（含漂移修复与翻译对齐）/ KRC（XOR+zlib+type1翻译）/ QRC（上游非标准 DES+zlib+XML）
+//!   解析、`LyricSplit` 中日韩分行、逐字/词时间轴计算与二分当前行定位；
+//! - 线程局部歌单加载进度与部分结果交付（RAII 作用域防泄漏，panic 隔离）。
+//!
+//! 其余业务模块（三音源 API、Symphonia 解码、cpal 输出与 DSP、全服/派对网络、完整多页面 UI 与 3D 歌词）
+//! 在阶段三后续子模块按确认的路线图逐模块接入。
 
 mod app_event;
 mod bus;
 mod config;
-mod error;
+pub mod error;
+pub mod lyric;
+pub mod music;
 mod module_state;
 mod network;
 mod ui;
@@ -39,6 +49,7 @@ const MAX_INBOX_DRAIN_PER_TICK: usize = 256;
 
 struct MainState {
     config: config::runtime::ConfigController,
+    music_settings: music::settings::MusicSettingsState,
     modules: module_state::ModuleRegistry,
     inbox_rx: bus::InboxReceiver<app_event::WorkerEvent>,
     inbound: network::InboundBuffer,
@@ -69,6 +80,7 @@ impl SharedCore {
         Self {
             main: Mutex::new(MainState {
                 config: config::runtime::ConfigController::new(),
+                music_settings: music::settings::MusicSettingsState::default(),
                 modules: module_state::ModuleRegistry::new(),
                 inbox_rx,
                 inbound: network::InboundBuffer::new(),
@@ -174,6 +186,7 @@ impl MineKumusicMod {
 
         let MainState {
             config,
+            music_settings,
             modules,
             inbox_rx,
             ui_visual: _,
@@ -187,6 +200,8 @@ impl MineKumusicMod {
             config.handle_event(ev, tick, pool, inbox_tx, modules);
         }
         config.on_tick(tick, pool, inbox_tx, modules);
+        // M1 配置热同步：ConfigTree 值变化时更新音乐/歌词运行时快照并递增 revision（O(1) 纯内存比较）。
+        music_settings.sync_from_tree(config.tree());
         // 阶段二暂无音频解码器，但为后续 HUD 律动预留空转取出点，保证队列不会堆积陈旧事件。
         let _ = modules.drain_transitions();
     }
