@@ -6,6 +6,11 @@
 //! - 入站帧只在此按通道有界缓存（有容量与单帧字节上限，溢出丢弃并计数，绝不无限占内存），
 //!   具体的 `MusicProtocol` 21 字节分片重组与 JSON 编解码在阶段三协议模块接入消费队列。
 
+pub mod protocol;
+pub mod server_download;
+pub mod server_music;
+pub mod party;
+
 use std::collections::{BTreeMap, VecDeque};
 
 use mod_api::{PayloadId, Registrar};
@@ -85,8 +90,6 @@ impl InboundBuffer {
         false
     }
 
-    /// 阶段三协议模块按通道消费；骨架阶段用于有界流量监控和测试。
-    #[allow(dead_code)]
     pub fn pop(&mut self, channel: &str) -> Option<Vec<u8>> {
         self.queues.get_mut(channel).and_then(VecDeque::pop_front)
     }

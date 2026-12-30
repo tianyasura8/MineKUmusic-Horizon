@@ -38,7 +38,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use mod_api::{HostBlockStates, 
-    ClientHost, ClientPacketEvent, ClientStoppingEvent, ClientTickPreEvent, Flow, Hooks,
+    ClientDisconnectingEvent, ClientHost, ClientPacketEvent, ClientStoppingEvent, ClientTickPreEvent, Flow, Hooks,
     InputKeyEvent, KeyAction, KeyRegistration, MusicEvent, Registrar, RegistrationContext,
     ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
 };
@@ -62,6 +62,9 @@ struct MainState {
     env_ctx: audio::env::ListenerEnvironment,
     tick: u64,
     translated: bool,
+    server_music: network::server_music::ServerMusic,
+    server_connection_present: bool,
+    ui_open_pending: bool,
 }
 
 struct SharedCore {
@@ -99,6 +102,9 @@ impl SharedCore {
                 env_ctx: audio::env::ListenerEnvironment::default(),
                 tick: 0,
                 translated: false,
+                server_music: network::server_music::ServerMusic::new(),
+                server_connection_present: false,
+                ui_open_pending: false,
             }),
             pool,
             inbox_tx,
@@ -124,6 +130,7 @@ impl SharedCore {
         let accounts = sources::accounts::global_accounts();
         accounts.set_dir(music_data);
         let mut guard = self.lock_main();
+        guard.server_music.set_settings_file(dir.join("server-music.properties"));
         guard.sources_service.warm_account_cache(&self.pool, &self.inbox_tx);
         let store = config::store::ConfigStore::new(dir);
         guard.config.attach_store(store);
@@ -232,6 +239,77 @@ impl MineKumusicMod {
         let _ = modules.drain_transitions();
         }
         self.service_player_main_thread(host);
+        self.service_server_music_main_thread(host);
+    }
+
+    fn service_server_music_main_thread(&self, host: &dyn ClientHost) {
+        let in_world = self.core.in_world.load(Ordering::Acquire);
+        let (server_present, can_send) = if in_world {
+            let session_ok = host.client_session().client_server().is_some();
+            let chan = mod_api::PayloadId(network::MUSIC_CHANNEL.to_owned());
+            (session_ok, session_ok && host.has_channel(&chan))
+        } else {
+            (false, false)
+        };
+        let chan = mod_api::PayloadId(network::MUSIC_CHANNEL.to_owned());
+        let outbound: Vec<Vec<u8>>;
+        {
+            let mut guard = self.core.lock_main();
+            if server_present {
+                if !guard.server_connection_present {
+                    guard.server_music.connection_opened();
+                    guard.server_connection_present = true;
+                }
+                let ready = guard.server_music.transport_ready();
+                if can_send && !ready {
+                    guard.server_music.play_ready(network::protocol::monotonic_ms());
+                } else if !can_send && ready {
+                    guard.server_music.configuration_phase();
+                }
+                for _ in 0..64 {
+                    let Some(frame) = guard.inbound.pop(network::MUSIC_CHANNEL) else { break };
+                    guard.server_music.receive(&frame, &self.core.player);
+                }
+                guard.server_music.tick(&self.core.player);
+            } else if guard.server_connection_present || guard.server_music.connected || guard.server_music.joined {
+                guard.server_music.disconnected(&self.core.player);
+                guard.server_connection_present = false;
+            }
+            if guard.server_music.consume_menu_request(network::protocol::monotonic_ms()) {
+                guard.ui_open_pending = true;
+            }
+            if let Some((path, content)) = guard.server_music.take_settings_write() {
+                let (pool_path, pool_content) = (path.clone(), content.clone());
+                let submit_res = self.core.pool.submit(move |_ctx| {
+                    if let Some(parent) = pool_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let tmp = pool_path.with_extension("properties.tmp");
+                    std::fs::write(&tmp, &pool_content)?;
+                    std::fs::rename(&tmp, &pool_path)?;
+                    Ok(())
+                });
+                if submit_res.is_err() {
+                    let _ = std::thread::Builder::new()
+                        .name("minekumusic-settings".to_owned())
+                        .spawn(move || {
+                            if let Some(parent) = path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let tmp = path.with_extension("properties.tmp");
+                            if std::fs::write(&tmp, &content).is_ok() {
+                                let _ = std::fs::rename(&tmp, &path);
+                            }
+                        });
+                }
+            }
+            outbound = guard.server_music.drain_outbox(64);
+        }
+        for frame in outbound {
+            if host.queue_payload_to_server(&chan, mod_api::PayloadBytes(frame)).is_err() {
+                break;
+            }
+        }
     }
 
     fn service_player_main_thread(&self, host: &mut dyn ClientHost) {
@@ -493,13 +571,24 @@ impl Hooks for MineKumusicMod {
 
     fn client_level_unload(&self, _host: &mut dyn ClientHost, _event: &mut mod_api::ClientLevelUnloadEvent<'_>) {
         self.core.in_world.store(false, Ordering::Release);
-        self.core.lock_main().room_sampler.clear();
+        let mut guard = self.core.lock_main();
+        guard.room_sampler.clear();
+        guard.server_music.disconnected(&self.core.player);
+        guard.server_connection_present = false;
+    }
+
+    fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
+        let mut guard = self.core.lock_main();
+        guard.server_music.disconnected(&self.core.player);
+        guard.server_connection_present = false;
     }
 
     fn client_stopping(&self, _host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
         if !self.core.shutdown_started.swap(true, Ordering::AcqRel) {
             {
                 let mut guard = self.core.lock_main();
+                guard.server_music.disconnected(&self.core.player);
+                self.core.player.stop();
                 guard.sources_service.shutdown();
                 guard.config.flush_on_exit();
             }

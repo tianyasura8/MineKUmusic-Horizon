@@ -177,7 +177,7 @@ pub enum PlayerCommand {
     },
     PrefetchServer { track: Track, url: String, entry_id: String },
     ClearServerPrefetch,
-    RestoreQueue { tracks: Vec<Track>, index: i64, position_ms: i64, paused: bool },
+    RestoreQueue { tracks: Vec<Track>, index: i64, position_ms: i64, paused: bool, active: bool },
     Shutdown,
 }
 
@@ -550,7 +550,11 @@ impl MusicPlayerHandle {
     }
 
     pub fn restore_queue(&self, tracks: Vec<Track>, index: i64, position_ms: i64, paused: bool) {
-        self.send(PlayerCommand::RestoreQueue { tracks, index, position_ms, paused });
+        self.send(PlayerCommand::RestoreQueue { tracks, index, position_ms, paused, active: true });
+    }
+
+    pub fn restore_queue_with_active(&self, tracks: Vec<Track>, index: i64, position_ms: i64, paused: bool, active: bool) {
+        self.send(PlayerCommand::RestoreQueue { tracks, index, position_ms, paused, active });
     }
 
     pub fn set_party_state(&self, role_active: bool, controls_locked: bool, can_control: bool, server_joined: bool, supports_qq: bool, supports_kugou: bool) {
@@ -867,7 +871,7 @@ impl PlayerCore {
                     let tracks = self.queue.clone();
                     let idx = self.index;
                     let pos = self.paused_at_ms;
-                    self.restore_queue(tracks, idx, pos, false, shared, opts, tx);
+                    self.restore_queue(tracks, idx, pos, false, true, shared, opts, tx);
                 }
             }
             _ => {}
@@ -903,7 +907,7 @@ impl PlayerCore {
         shared.position_ms.store(0, Ordering::Release);
     }
 
-    fn restore_queue(&mut self, tracks: Vec<Track>, saved_index: i64, position: i64, paused: bool, shared: &Arc<PlayerShared>, opts: &MusicPlayerOptions, tx: &Sender<InternalMsg>) {
+    fn restore_queue(&mut self, tracks: Vec<Track>, saved_index: i64, position: i64, paused: bool, active: bool, shared: &Arc<PlayerShared>, opts: &MusicPlayerOptions, tx: &Sender<InternalMsg>) {
         self.radio_revision += 1;
         self.follow_mode = false;
         self.queue = tracks;
@@ -914,6 +918,21 @@ impl PlayerCore {
         }
         self.index = saved_index;
         self.up_next.clear();
+        if !active {
+            // Upstream `restoreQueue(..., active = false)` calls `stop()` after assigning queue/index,
+            // which keeps `queue` and `index` intact and leaves the player in Stopped.
+            self.audio_cache = None;
+            self.stop_decode(shared);
+            self.current = None;
+            self.state = PlayState::Stopped;
+            self.message.clear();
+            self.quality_override = None;
+            self.playing_quality.clear();
+            self.paused_at_ms = 0;
+            shared.position_ms.store(0, Ordering::Release);
+            self.publish(shared);
+            return;
+        }
         if paused {
             self.current = self.queue.get(self.index as usize).cloned();
             let track = self.current.clone();
@@ -1300,7 +1319,9 @@ fn handle_msg(msg: InternalMsg, core: &mut PlayerCore, shared: &Arc<PlayerShared
                 };
                 core.prefetch = Some(slot);
                 let handle = thread::Builder::new().name("minekumusic-prefetch".to_owned()).spawn(move || {
-                    let bytes = download_direct_url(&url, MusicSource::Netease, &|| shared_p.prefetch_token.load(Ordering::Acquire) != token, false);
+                    // Strict ServerAudioDownload policy (CDN whitelist, SSRF/Fake-IP, 64 MiB cap).
+                    let bytes = crate::network::server_download::ServerAudioDownloader::default()
+                        .read(&url, &|| shared_p.prefetch_token.load(Ordering::Acquire) == token);
                     let _ = ptx.send(bytes);
                 });
                 if let Ok(h) = handle {
@@ -1312,8 +1333,8 @@ fn handle_msg(msg: InternalMsg, core: &mut PlayerCore, shared: &Arc<PlayerShared
                 shared.prefetch_token.store(0, Ordering::Release);
                 core.prefetch = None;
             }
-            PlayerCommand::RestoreQueue { tracks, index, position_ms, paused } => {
-                core.restore_queue(tracks, index, position_ms, paused, shared, opts, tx);
+            PlayerCommand::RestoreQueue { tracks, index, position_ms, paused, active } => {
+                core.restore_queue(tracks, index, position_ms, paused, active, shared, opts, tx);
             }
             PlayerCommand::Shutdown => {
                 core.stop_decode(shared);
@@ -1447,7 +1468,8 @@ fn load_track_bytes(
             }
         }
         if bytes.is_none() {
-            bytes = download_direct_url(url, MusicSource::Netease, cancel, track.cloud);
+            // Server channel direct URL: strict CDN/DNS/redirect policy on this background loader thread.
+            bytes = crate::network::server_download::ServerAudioDownloader::default().read(url, &|| !cancel());
         }
         let b = bytes.ok_or_else(|| "Server audio could not be loaded".to_owned())?;
         if b.len() < MIN_VALID_AUDIO_BYTES {
