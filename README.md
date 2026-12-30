@@ -42,7 +42,7 @@ cargo horizon-mod check target/horizon-mod/minekumusic.hmod
 cargo +1.99.1 test --lib -j 2
 ```
 
-配置文件与 Java 版字节结构兼容：`<游戏实例目录>/config/dangomusic/config.json`（85 个 `@ModuleValue` 键、模块开关、`#RRGGBB` 大写颜色、原子 `.tmp` 重命名写盘与损坏回退），可直接复用 Java 版配置（账号 Cookie 加密文件独立存放于 `music_data/`，不跨语言解密迁移）。
+配置文件与 Java 版字节结构兼容：`<游戏实例目录>/config/dangomusic/config.json`（85 个 `@ModuleValue` 键、模块开关、`#RRGGBB` 大写颜色、原子 `.tmp` 重命名写盘与损坏回退），可直接复用 Java 版配置。注意：账号 Cookie、`<source>_session.json` 与 `netease_cookie.txt` 均按上游方式**明文存放**在实例 `music_data/`（session JSON 在 Unix 下权限设为 `0600`），另有 `music_data/kugou_device.json`；`server-music.properties` 与 `sound_tuning.json` 位于**游戏实例根目录**，请妥善保护实例目录隐私。
 
 ## Differences from the original
 
