@@ -275,6 +275,41 @@ impl ConfigController {
         self.dirty_since_tick = Some(tick);
     }
 
+    /// Sanitized per-setting mutation used by the in-game settings page.
+    /// Reuses `ConfigTree::set_raw_sanitized` so range clamping and float rounding match upstream.
+    pub fn set_setting_value(
+        &mut self,
+        module: &str,
+        key: &str,
+        value: &serde_json::Value,
+        tick: u64,
+    ) -> bool {
+        self.current_tick = tick;
+        let changed = self.tree.set_raw_sanitized(module, key, value);
+        if changed {
+            self.dirty_since_tick = Some(tick);
+        }
+        changed
+    }
+
+    /// Set an explicit module enabled state (used by settings groups with a master switch).
+    pub fn set_module_enabled_state(
+        &mut self,
+        name: &str,
+        enabled: bool,
+        modules: &mut ModuleRegistry,
+        tick: u64,
+    ) -> bool {
+        self.current_tick = tick;
+        if modules.is_enabled(name) == enabled {
+            return false;
+        }
+        modules.set_enabled(name, enabled);
+        self.tree.set_module_enabled(name, enabled);
+        self.dirty_since_tick = Some(tick);
+        true
+    }
+
     /// 客户端退出时调用（游戏主线程安全）：启动一个独立命名的后台线程串在 `last_saved`
     /// 互斥锁后写入最终快照（若有写盘任务进行中则排队在其后保证最终状态最新），主线程绝不 join。
     pub fn flush_on_exit(&self) {
@@ -355,5 +390,18 @@ mod tests {
 
         pool.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_page_mutations_clamp_and_toggle_idempotently() {
+        let mut ctrl = ConfigController::new();
+        let mut modules = ModuleRegistry::new();
+        assert!(ctrl.set_setting_value("NeteaseMusic", "volume", &serde_json::json!(999.0), 10));
+        let v = ctrl.tree().get_float("NeteaseMusic", "volume").unwrap_or(1.0);
+        assert!(v <= 1.0 + 1e-5, "volume must be clamped to catalogue range, got {v}");
+        assert!(!ctrl.set_module_enabled_state("SongCard", false, &mut modules, 11), "SongCard default is false; idempotent set must return false");
+        assert!(ctrl.set_module_enabled_state("SongCard", true, &mut modules, 12));
+        assert!(modules.is_enabled("SongCard"));
+        assert!(!ctrl.set_module_enabled_state("SongCard", true, &mut modules, 13));
     }
 }
