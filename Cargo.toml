@@ -21,9 +21,7 @@ serde_json = "=1.0.157"
 # Background HTTP client (worker threads only; exact version & features of game lock).
 ureq = { version = "=2.12.1", default-features = false, features = ["tls", "socks-proxy"] }
 
-# Standalone audio output stream on a dedicated audio thread (game lock: cpal 0.16.0).
-cpal = "=0.16.0"
-
+# Audio output uses Horizon's native mixer stream (`ClientHost::open_audio_stream`), no external cpal needed.
 # Decoder sub-crates only: never depend on the `symphonia` meta crate with new features,
 # so the game's symphonia (default-features=false, features=["ogg","vorbis"]) stays untouched.
 # symphonia-core / symphonia-metadata / symphonia-format-ogg / symphonia-codec-vorbis already exist

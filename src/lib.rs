@@ -17,7 +17,7 @@
 //!   解析、`LyricSplit` 中日韩分行、逐字/词时间轴计算与二分当前行定位；
 //! - 线程局部歌单加载进度与部分结果交付（RAII 作用域防泄漏，panic 隔离）。
 //!
-//! 其余业务模块（三音源 API、Symphonia 解码、cpal 输出与 DSP、全服/派对网络、完整多页面 UI 与 3D 歌词）
+//! 其余业务模块（全服/派对网络、完整多页面 UI 与 3D 歌词）
 //! 在阶段三后续子模块按确认的路线图逐模块接入。
 
 pub mod audio;
@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
-use mod_api::{
+use mod_api::{HostBlockStates, 
     ClientHost, ClientPacketEvent, ClientStoppingEvent, ClientTickPreEvent, Flow, Hooks,
     InputKeyEvent, KeyAction, KeyRegistration, MusicEvent, Registrar, RegistrationContext,
     ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent, ScreenRenderPostEvent,
@@ -58,6 +58,8 @@ struct MainState {
     ui_visual: ui::UiVisualState,
     ui_layout: ui::PanelLayout,
     sources_service: sources::service::SourceService,
+    room_sampler: audio::env::RoomSampler,
+    env_ctx: audio::env::ListenerEnvironment,
     tick: u64,
     translated: bool,
 }
@@ -69,6 +71,9 @@ struct SharedCore {
     instance_dir: OnceLock<PathBuf>,
     /// 音频播放引擎启动后由播放控制模块置 true，`music` 钩子据此淡出原版 BGM。
     playback_active: AtomicBool,
+    applied_player_settings_rev: std::sync::atomic::AtomicU64,
+    in_world: AtomicBool,
+    player: audio::MusicPlayerHandle,
     /// 界面内按钮 / 热键在只读 host 的屏幕钩子中置位，下一客户端 tick 由 `&mut dyn ClientHost` 关闭界面。
     pending_close: AtomicBool,
     shutdown_started: AtomicBool,
@@ -90,6 +95,8 @@ impl SharedCore {
                 ui_visual: ui::UiVisualState::default(),
                 ui_layout: ui::compute_layout(854.0, 480.0),
                 sources_service: sources::service::SourceService::new(),
+                room_sampler: audio::env::RoomSampler::default(),
+                env_ctx: audio::env::ListenerEnvironment::default(),
                 tick: 0,
                 translated: false,
             }),
@@ -97,6 +104,9 @@ impl SharedCore {
             inbox_tx,
             instance_dir: OnceLock::new(),
             playback_active: AtomicBool::new(false),
+            applied_player_settings_rev: std::sync::atomic::AtomicU64::new(0),
+            in_world: AtomicBool::new(false),
+            player: audio::MusicPlayerHandle::new_default(),
             pending_close: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
         }
@@ -191,6 +201,7 @@ impl MineKumusicMod {
 
         let pool = &self.core.pool;
         let inbox_tx = &self.core.inbox_tx;
+        {
         let mut guard = self.core.lock_main();
         guard.tick = guard.tick.saturating_add(1);
         let tick = guard.tick;
@@ -219,6 +230,71 @@ impl MineKumusicMod {
         music_settings.sync_from_tree(config.tree());
         // 阶段二暂无音频解码器，但为后续 HUD 律动预留空转取出点，保证队列不会堆积陈旧事件。
         let _ = modules.drain_transitions();
+        }
+        self.service_player_main_thread(host);
+    }
+
+    fn service_player_main_thread(&self, host: &mut dyn ClientHost) {
+        self.core.player.service_main_thread(host);
+        let snap_opt = self.core.lock_main().music_settings.snapshot.clone();
+        let rev = self.core.lock_main().music_settings.revision;
+        if rev != 0 && rev != self.core.applied_player_settings_rev.load(Ordering::Acquire) {
+            if let Some(snap) = snap_opt.as_ref() {
+                self.core.player.set_volume(snap.volume);
+                self.core.player.set_shuffle(snap.shuffle);
+                self.core.player.set_repeat_one(snap.repeat_one);
+                self.core.player.set_normalize(snap.normalize);
+                self.core.player.set_default_quality(snap.audio_quality);
+            }
+            self.core.applied_player_settings_rev.store(rev, Ordering::Release);
+        }
+
+        let psnap = self.core.player.snapshot();
+        self.core.playback_active.store(psnap.state == audio::PlayState::Playing, Ordering::Release);
+
+        let env_enabled = snap_opt.as_ref().map(|s| s.env_audio).unwrap_or(true) && psnap.state == audio::PlayState::Playing;
+        let mut room_for_targets = None;
+        if env_enabled && self.core.in_world.load(Ordering::Acquire) {
+            if let Some(level) = host.client_session().client_level() {
+                if let Some(cam) = host.camera() {
+                    let pos_i = [cam.position[0].floor() as i32, cam.position[1].floor() as i32, cam.position[2].floor() as i32];
+                    let sky = level.can_see_sky(host, pos_i).unwrap_or(true);
+                    let rain = if level.is_raining_at(host, pos_i).unwrap_or(false) { 1.0 } else { 0.0 };
+                    self.core.lock_main().env_ctx = audio::env::ListenerEnvironment {
+                        underwater: false,
+                        sky_visible: sky,
+                        enclosure: 0.0,
+                        rain,
+                    };
+                    let mut guard = self.core.lock_main();
+                    let tick_now = guard.tick;
+                    guard.room_sampler.update(true, cam.position, cam.yaw as f32, tick_now, &|bx, by, bz| {
+                        let Some(st) = level.block_state(host, [bx, by, bz]) else { return 0.1 };
+                        let bs = host.block_states();
+                        let air = bs.is_air(st).unwrap_or(false);
+                        let repl = bs.replaceable(st).unwrap_or(false);
+                        let non_solid = match bs.collision(st) {
+                            Some(mod_api::StateCollision::Fixed(v)) | Some(mod_api::StateCollision::Contextual(v)) => v.is_empty(),
+                            _ => true,
+                        };
+                        if air || repl {
+                            return -1.0;
+                        }
+                        let (step_id, break_id) = bs
+                            .sound(st)
+                            .map(|bs| (bs.step.to_string(), bs.break_sound.to_string()))
+                            .unwrap_or_default();
+                        audio::env::absorption_for_block(&step_id, &break_id, non_solid, air)
+                    });
+                    room_for_targets = guard.room_sampler.room;
+                }
+            }
+        } else if !env_enabled || !self.core.in_world.load(Ordering::Acquire) {
+            self.core.lock_main().room_sampler.clear();
+        }
+        let env_ctx = self.core.lock_main().env_ctx;
+        let targets = audio::env::compute_targets(env_enabled, true, 1.0, Some(&env_ctx), room_for_targets.as_ref());
+        self.core.player.set_env_targets(targets);
     }
 
     fn handle_input_key(&self, host: &mut dyn ClientHost, event: &InputKeyEvent<'_>) {
@@ -411,6 +487,15 @@ impl Hooks for MineKumusicMod {
         }
     }
 
+    fn client_level_load(&self, _host: &mut dyn ClientHost, _event: &mut mod_api::ClientLevelLoadEvent<'_>) {
+        self.core.in_world.store(true, Ordering::Release);
+    }
+
+    fn client_level_unload(&self, _host: &mut dyn ClientHost, _event: &mut mod_api::ClientLevelUnloadEvent<'_>) {
+        self.core.in_world.store(false, Ordering::Release);
+        self.core.lock_main().room_sampler.clear();
+    }
+
     fn client_stopping(&self, _host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
         if !self.core.shutdown_started.swap(true, Ordering::AcqRel) {
             {
@@ -418,6 +503,7 @@ impl Hooks for MineKumusicMod {
                 guard.sources_service.shutdown();
                 guard.config.flush_on_exit();
             }
+            self.core.player.shutdown();
             self.core.pool.shutdown();
         }
     }

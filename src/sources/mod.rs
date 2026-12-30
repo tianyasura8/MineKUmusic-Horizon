@@ -237,6 +237,10 @@ impl SourcesRegistry {
         &self.netease
     }
 
+    pub fn kugou(&self) -> &Arc<kugou::KugouMusicSource> {
+        &self.kugou
+    }
+
     pub fn api(&self, source: MusicSource) -> Arc<dyn MusicSourceApi> {
         match source {
             MusicSource::Netease => self.netease.clone(),

@@ -17,11 +17,11 @@ use symphonia_core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOption
 use symphonia_core::meta::MetadataOptions;
 use symphonia_core::probe::{Hint, Probe};
 
-struct CodecSet {
-    codecs: CodecRegistry,
+pub(crate) struct CodecSet {
+    pub(crate) codecs: CodecRegistry,
 }
 
-fn codec_set() -> &'static CodecSet {
+pub(crate) fn codec_set() -> &'static CodecSet {
     static SET: OnceLock<CodecSet> = OnceLock::new();
     SET.get_or_init(|| {
         let mut codecs = CodecRegistry::new();
@@ -47,9 +47,9 @@ fn probe_set() -> &'static FormatProbeSet {
     })
 }
 
-struct MemMediaSource {
-    cursor: Cursor<Vec<u8>>,
-    len: u64,
+pub(crate) struct MemMediaSource {
+    pub(crate) cursor: Cursor<Vec<u8>>,
+    pub(crate) len: u64,
 }
 
 impl Read for MemMediaSource {
