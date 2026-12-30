@@ -1,0 +1,53 @@
+[package]
+name = "mod-minekumusic"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "MineKUmusic high-fidelity native Rust port for Horizon (Minecraft 26.3)."
+repository = "https://github.com/tianyasura8/MineKUmusic-Horizon"
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+build = false
+
+[dependencies]
+horizon-mod-api = { path = ".horizon/sdk/api/crates/horizon-mod-api" }
+
+# Serialization — exact versions & features already present in pinned Horizon 26.3 Cargo.lock.
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+# Background HTTP client (worker threads only; exact version & features of game lock).
+ureq = { version = "=2.12.1", default-features = false, features = ["tls", "socks-proxy"] }
+
+# Standalone audio output stream on a dedicated audio thread (game lock: cpal 0.16.0).
+cpal = "=0.16.0"
+
+# Decoder sub-crates only: never depend on the `symphonia` meta crate with new features,
+# so the game's symphonia (default-features=false, features=["ogg","vorbis"]) stays untouched.
+# symphonia-core / symphonia-metadata / symphonia-format-ogg / symphonia-codec-vorbis already exist
+# in the game lock at 0.5.5. The three bundle/xiph leaf crates are pure Rust, build.rs-free,
+# and depend only on symphonia-core/symphonia-metadata/log/lazy_static already in the lock.
+symphonia-core = "=0.5.5"
+symphonia-metadata = "=0.5.5"
+symphonia-bundle-mp3 = { version = "=0.5.5", default-features = false, features = ["mp3"] }
+symphonia-bundle-flac = "=0.5.5"
+symphonia-format-ogg = "=0.5.5"
+symphonia-codec-vorbis = "=0.5.5"
+
+# Crypto & encoding for NetEase weapi, Kugou/QQ signing, protocol hashing — all in game lock.
+aes = "=0.8.4"
+cbc = "=0.1.2"
+base64 = "=0.22.1"
+sha1 = "=0.10.7"
+sha2 = "=0.10.9"
+
+# Cover art & QR matrix — all pure Rust, already in game lock (qrcode with default-features=false has no image dep).
+png = "=0.18.1"
+zune-jpeg = "=0.4.21"
+qrcode = { version = "=0.14.1", default-features = false }
+
+# URL building / percent encoding — exact versions already in game lock.
+url = "=2.5.9"
+percent-encoding = "=2.3.2"

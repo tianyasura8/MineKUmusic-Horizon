@@ -1,0 +1,20 @@
+id = "minekumusic"
+name = "MineKUmusic"
+version = "0.1.0"
+description = "MineKUmusic high-fidelity port for Horizon (Rust Minecraft 26.3): multi-source music player, lyrics, EQ, party sync and full animated UI."
+authors = ["tianyasura8", "小乐 (upstream MineKUmusic)"]
+license = "GPL-3.0-only"
+license_url = "https://www.gnu.org/licenses/gpl-3.0.html"
+credits = "Port of MineKUmusic by kuxiaole (小乐), based on Sorihiko's DangoMusic (GPL-3.0); server protocol derived from Coloryr's AllMusic."
+homepage = "https://github.com/tianyasura8/MineKUmusic-Horizon"
+issues = "https://github.com/tianyasura8/MineKUmusic-Horizon/issues"
+api = "0.2"
+side = "client"
+capabilities = ["registries"]
+
+ported_from = { id = "dangomusic", version = "1.9.6 (e364a9c)", license = "GPL-3.0-only", url = "https://github.com/kuxiaole/MineKUmusic" }
+
+[native]
+game = "26.3"
+horizon = "c666da0ce8ba97d5542e9d321d40f9df10455e29"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"
