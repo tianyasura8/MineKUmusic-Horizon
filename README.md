@@ -14,7 +14,7 @@
 ### 已实现功能
 
 - **完整音乐播放器 UI（按 `M` 打开）**：主界面（推荐歌单、每日推荐、排行榜、热门歌手/榜单入口）、搜索（支持三音源切换与分页）、歌单详情与歌单轨道侧栏、歌手详情、队列视图、全服点歌页、四模块全部 85 项设置的设置页（带搜索与滚动平滑跟随）、全屏播放详情（流体主色背景、黑胶旋转唱片、封面模糊背景、逐字卡拉 OK 歌词与翻译歌词、音质切换、10 段均衡器与变速变调面板）、悬浮底部播放栏（播放/暂停/上一首/下一首、进度拖动、音量、播放模式、心动模式、收藏喜欢、歌词开关、音效弹窗、听歌识曲/点歌弹窗）、二维码扫码登录弹窗（网易云 / QQ / 酷狗及 QQ 概念版等）、颜色选择器、曲目右键菜单、窗口拖拽与边缘缩放（位置尺寸自动持久化到 `windowX/Y/W/H`）。
-- **三音源在线能力**：网易云音乐（weapi/eapi 加密、搜索三级回退、音质回退链与试听处理、LRC/YRC/翻译歌词与云歌词）、QQ 音乐（搜索、直链白名单与试听过滤、QRC 歌词与翻译、会话续期、每日 30 首、云盘、个人歌单与歌手目录、基于 TLS WebSocket 的 MQTT 5.0 扫码登录）、酷狗音乐（网关/网页签名、多链直链与 Symphonia 解码探测、KRC 歌词、个人歌单倒序分页与排序、概念版 VIP 领取、云盘协议、普通与概念版扫码登录），统一 RFC 6265 CookieJar、加密凭据本地持久化与后台刷新。
+- **三音源在线能力**：网易云音乐（weapi/eapi 加密、搜索三级回退、音质回退链与试听处理、LRC/YRC/翻译歌词与云歌词）、QQ 音乐（搜索、直链白名单与试听过滤、QRC 歌词与翻译、会话续期、每日 30 首、云盘、个人歌单与歌手目录、基于 TLS WebSocket 的 MQTT 5.0 扫码登录）、酷狗音乐（网关/网页签名、多链直链与 Symphonia 解码探测、KRC 歌词、个人歌单倒序分页与排序、概念版 VIP 领取、云盘协议、普通与概念版扫码登录），统一 RFC 6265 CookieJar、与上游一致的本地凭据持久化（Cookie/session 明文落盘，Unix 下 session 权限 `0600`）与后台刷新。
 - **音频播放与 DSP**：后台线程下载与 Symphonia 解码（MP3 / FLAC / Ogg Vorbis），主线程通过 Horizon 原生 `open_audio_stream`（`SoundSource::Ui` + `StreamPlacement::Flat`）混音输出，主线程零网络/解码阻塞；10 段 RBJ 均衡器（11 个精确预设 + 自动前级增益 + tanh 软限幅）、WSOLA 变速与 Catmull-Rom 变调（含速度/音高联动）、水下低通与 Freeverb 混响、基于 48 条声线追踪的房间声学（Eyring 混响时间）与水下/环境参数实时热同步、响度表、32 段 FFT 频谱与鼓点检测器。所有网络与落盘在固定后台工作线程池执行，经有界非阻塞通道回传主线程。
 - **完整歌词引擎**：LRC、YRC（含 10 秒×3 句漂移自动回退 LRC）、KRC（XOR+zlib+类型 1 翻译）、QRC（上游非标准 DES+zlib+XML 反转义）、翻译时间窗对齐、中日韩分行、逐字时间轴估算与二分定位。
 - **游戏内 HUD 与 3D 世界歌词**：灵动岛（切歌按 `notifyTime` 展开、迷你频谱条、平滑宽度过渡与避让 Boss 血条）、歌词卡片 SongCard（`scale`/`showPaused`/`posX`/`posY`）、Song info 胶囊、座舱侧歌词（位置/配色模式/半透明玻璃背景/惯性跟随），以及世界投影 3D 歌词（`spread` 扇形展开、`scale`/`distance`、歌词配色、彩虹色、翻译行、按 `wiggleFps` 抖动的摆动、`wordPop` 脉动、`glow` 光晕放大重影近似）和环境声学调试反射线（`envRays` 直接画出真实房间射线追踪线段）。
@@ -43,6 +43,8 @@ cargo +1.99.1 test --lib -j 2
 ```
 
 配置文件与 Java 版字节结构兼容：`<游戏实例目录>/config/dangomusic/config.json`（85 个 `@ModuleValue` 键、模块开关、`#RRGGBB` 大写颜色、原子 `.tmp` 重命名写盘与损坏回退），可直接复用 Java 版配置。注意：账号 Cookie、`<source>_session.json` 与 `netease_cookie.txt` 均按上游方式**明文存放**在实例 `music_data/`（session JSON 在 Unix 下权限设为 `0600`），另有 `music_data/kugou_device.json`；`server-music.properties` 与 `sound_tuning.json` 位于**游戏实例根目录**，请妥善保护实例目录隐私。
+
+网络与本地数据补充说明：QQ 扫码登录仅连接固定主机 `mu.y.qq.com:443`（MQTT 5.0 over TLS WebSocket）；当模组内网易云未登录且 Cookie 无法获取用户 ID 时，Windows 下会尝试读取本地网易云桌面客户端 `%LOCALAPPDATA%\NetEase\CloudMusic\webdata\file\recentListen` 中的 `uid`，并将该用户 ID 作为参数发送到 `music.163.com/api/user/playlist/` 拉取歌单（不会上传该本地文件本身，但本地 Cookie/token 会作为请求凭据发送至对应音乐平台接口）；全服音乐同步曲目封面会从服务端或其他玩家提供的 `coverUrl` 直接加载图片，因此图片请求目标主机不限于上述音乐平台 CDN。此外 `main` 分支已修复 QQ 扫码通道原先把 WebSocket 数据写入裸 TCP `sock` 而绕过 TLS 的问题（改为写入 rustls `StreamOwned`），该代码修复将进入下一补丁版本，已发布且经商店 staging 的 0.2.0 包哈希保持不变。
 
 ## Differences from the original
 

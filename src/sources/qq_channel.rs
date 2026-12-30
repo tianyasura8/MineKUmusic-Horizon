@@ -95,8 +95,8 @@ impl TlsWs {
         let req = format!(
             "GET {path} HTTP/1.1\r\nHost: {HOST}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\nOrigin: https://y.qq.com\r\nReferer: https://y.qq.com/\r\nUser-Agent: Mozilla/5.0\r\n\r\n"
         );
-        tls.sock.write_all(req.as_bytes()).map_err(|_| channel_err("QR WebSocket handshake failed"))?;
-        tls.sock.flush().ok();
+        tls.write_all(req.as_bytes()).map_err(|_| channel_err("QR WebSocket handshake failed"))?;
+        tls.flush().map_err(|_| channel_err("QR WebSocket flush failed"))?;
 
         let mut header: Vec<u8> = Vec::with_capacity(1024);
         let mut one = [0u8; 1];
@@ -164,8 +164,8 @@ impl TlsWs {
         for (i, b) in payload.iter().enumerate() {
             out.push(b ^ mask[i % 4]);
         }
-        self.stream.sock.write_all(&out).map_err(|_| channel_err("QR WebSocket write failed"))?;
-        self.stream.sock.flush().map_err(|_| channel_err("QR WebSocket flush failed"))?;
+        self.stream.write_all(&out).map_err(|_| channel_err("QR WebSocket write failed"))?;
+        self.stream.flush().map_err(|_| channel_err("QR WebSocket flush failed"))?;
         Ok(())
     }
 
