@@ -167,6 +167,7 @@ impl ConfigController {
                 self.phase = ConfigPhase::PendingApply;
                 self.try_apply_pending(tick, pool, out, modules);
             }
+            WorkerEvent::Source(_) => {}
             WorkerEvent::ConfigSaved(result) => {
                 self.save_in_flight = false;
                 match result {

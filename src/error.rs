@@ -32,6 +32,17 @@ impl Error {
         matches!(self, Error::Cancelled)
     }
 
+    pub fn is_timeout_like(&self) -> bool {
+        match self {
+            Error::Io(e) => matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock),
+            Error::Network(msg) | Error::SourceAccess(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                lower.contains("timeout") || lower.contains("timed out")
+            }
+            _ => false,
+        }
+    }
+
     pub fn config(msg: impl Into<String>) -> Self {
         Error::Config(msg.into())
     }

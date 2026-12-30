@@ -20,9 +20,11 @@
 //! 其余业务模块（三音源 API、Symphonia 解码、cpal 输出与 DSP、全服/派对网络、完整多页面 UI 与 3D 歌词）
 //! 在阶段三后续子模块按确认的路线图逐模块接入。
 
-mod app_event;
+pub mod audio;
+pub mod app_event;
 mod bus;
 mod config;
+pub mod sources;
 pub mod error;
 pub mod lyric;
 pub mod music;
@@ -55,6 +57,7 @@ struct MainState {
     inbound: network::InboundBuffer,
     ui_visual: ui::UiVisualState,
     ui_layout: ui::PanelLayout,
+    sources_service: sources::service::SourceService,
     tick: u64,
     translated: bool,
 }
@@ -86,6 +89,7 @@ impl SharedCore {
                 inbound: network::InboundBuffer::new(),
                 ui_visual: ui::UiVisualState::default(),
                 ui_layout: ui::compute_layout(854.0, 480.0),
+                sources_service: sources::service::SourceService::new(),
                 tick: 0,
                 translated: false,
             }),
@@ -104,8 +108,15 @@ impl SharedCore {
 
     fn ensure_store_from_instance(&self, instance_dir: PathBuf) {
         let dir = self.instance_dir.get_or_init(|| instance_dir);
+        // M2：凭据、账号 JSON、网易云 cookie 与酷狗设备文件统一放在游戏实例的 music_data 目录内。
+        let music_data = dir.join("music_data");
+        sources::credential::CredentialStore::set_user_dir_override(music_data.clone());
+        let accounts = sources::accounts::global_accounts();
+        accounts.set_dir(music_data);
+        let mut guard = self.lock_main();
+        guard.sources_service.warm_account_cache(&self.pool, &self.inbox_tx);
         let store = config::store::ConfigStore::new(dir);
-        self.lock_main().config.attach_store(store);
+        guard.config.attach_store(store);
     }
 }
 
@@ -189,6 +200,7 @@ impl MineKumusicMod {
             music_settings,
             modules,
             inbox_rx,
+            sources_service,
             ui_visual: _,
             ..
         } = &mut *guard;
@@ -197,7 +209,10 @@ impl MineKumusicMod {
         let mut events = Vec::new();
         inbox_rx.drain(MAX_INBOX_DRAIN_PER_TICK, |ev| events.push(ev));
         for ev in events {
-            config.handle_event(ev, tick, pool, inbox_tx, modules);
+            match ev {
+                app_event::WorkerEvent::Source(sev) => sources_service.handle_event(*sev),
+                other => config.handle_event(other, tick, pool, inbox_tx, modules),
+            }
         }
         config.on_tick(tick, pool, inbox_tx, modules);
         // M1 配置热同步：ConfigTree 值变化时更新音乐/歌词运行时快照并递增 revision（O(1) 纯内存比较）。
@@ -398,7 +413,11 @@ impl Hooks for MineKumusicMod {
 
     fn client_stopping(&self, _host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
         if !self.core.shutdown_started.swap(true, Ordering::AcqRel) {
-            self.core.lock_main().config.flush_on_exit();
+            {
+                let mut guard = self.core.lock_main();
+                guard.sources_service.shutdown();
+                guard.config.flush_on_exit();
+            }
             self.core.pool.shutdown();
         }
     }
