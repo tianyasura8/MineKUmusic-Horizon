@@ -1,6 +1,6 @@
 id = "minekumusic"
 name = "MineKUmusic-rs"
-version = "0.2.0"
+version = "0.2.1"
 description = "MineKUmusic-rs: multi-source music player (NetEase / QQ / Kugou), EQ/DSP, karaoke lyrics, server music sync, HUD and full animated UI for Horizon 26.3."
 authors = ["tianyasura8", "小乐 (upstream MineKUmusic)"]
 license = "GPL-3.0-only"

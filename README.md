@@ -27,12 +27,12 @@
 **从 GitHub Release 一键安装（推荐）**
 
 ```bash
-horizon-launcher mods add-github https://github.com/tianyasura8/MineKUmusic-Horizon/releases/tag/v0.2.0 --trust-native-code
+horizon-launcher mods add-github https://github.com/tianyasura8/MineKUmusic-Horizon/releases/tag/v0.2.1 --trust-native-code
 # 后续更新：
 horizon-launcher mods update-github minekumusic
 ```
 
-也可下载 Release 中的 `minekumusic-0.2.0.hmod` 放入游戏实例目录的 `horizon-native-mods/`，并在启动器的 **Settings > Native mods** 中针对目标游戏 pin 构建后启动。首次连接 Java 版全服音乐服务端时，请确认服务端安装的是兼容 `dangomusic:channel`（DGMS v1）的 DangoMusic / MineKUmusic 插件。
+也可下载 Release 中的 `minekumusic-0.2.1.hmod` 放入游戏实例目录的 `horizon-native-mods/`，并在启动器的 **Settings > Native mods** 中针对目标游戏 pin 构建后启动。首次连接 Java 版全服音乐服务端时，请确认服务端安装的是兼容 `dangomusic:channel`（DGMS v1）的 DangoMusic / MineKUmusic 插件。
 
 **从源码构建与测试**
 
@@ -44,7 +44,7 @@ cargo +1.99.1 test --lib -j 2
 
 配置文件与 Java 版字节结构兼容：`<游戏实例目录>/config/dangomusic/config.json`（85 个 `@ModuleValue` 键、模块开关、`#RRGGBB` 大写颜色、原子 `.tmp` 重命名写盘与损坏回退），可直接复用 Java 版配置。注意：账号 Cookie、`<source>_session.json` 与 `netease_cookie.txt` 均按上游方式**明文存放**在实例 `music_data/`（session JSON 在 Unix 下权限设为 `0600`），另有 `music_data/kugou_device.json`；`server-music.properties` 与 `sound_tuning.json` 位于**游戏实例根目录**，请妥善保护实例目录隐私。
 
-网络与本地数据补充说明：QQ 扫码登录仅连接固定主机 `mu.y.qq.com:443`（MQTT 5.0 over TLS WebSocket）；当模组内网易云未登录且 Cookie 无法获取用户 ID 时，Windows 下会尝试读取本地网易云桌面客户端 `%LOCALAPPDATA%\NetEase\CloudMusic\webdata\file\recentListen` 中的 `uid`，并将该用户 ID 作为参数发送到 `music.163.com/api/user/playlist/` 拉取歌单（不会上传该本地文件本身，但本地 Cookie/token 会作为请求凭据发送至对应音乐平台接口）；全服音乐同步曲目封面会从服务端或其他玩家提供的 `coverUrl` 直接加载图片，因此图片请求目标主机不限于上述音乐平台 CDN。此外 `main` 分支已修复 QQ 扫码通道原先把 WebSocket 数据写入裸 TCP `sock` 而绕过 TLS 的问题（改为写入 rustls `StreamOwned`），该代码修复将进入下一补丁版本，已发布且经商店 staging 的 0.2.0 包哈希保持不变。
+网络与本地数据补充说明：QQ 扫码登录仅连接固定主机 `mu.y.qq.com:443`（MQTT 5.0 over TLS WebSocket）；当模组内网易云未登录且 Cookie 无法获取用户 ID 时，Windows 下会尝试读取本地网易云桌面客户端 `%LOCALAPPDATA%\NetEase\CloudMusic\webdata\file\recentListen` 中的 `uid`，并将该用户 ID 作为参数发送到 `music.163.com/api/user/playlist/` 拉取歌单（不会上传该本地文件本身，但本地 Cookie/token 会作为请求凭据发送至对应音乐平台接口）；全服音乐同步曲目封面会从服务端或其他玩家提供的 `coverUrl` 直接加载图片，因此图片请求目标主机不限于上述音乐平台 CDN。自 **v0.2.1** 起已修复 QQ 扫码通道原先把 WebSocket 数据写入裸 TCP `sock` 而绕过 TLS 的问题（改为写入 rustls `StreamOwned`），建议直接使用 0.2.1 及以上版本。
 
 ## Differences from the original
 
