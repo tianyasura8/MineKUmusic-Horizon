@@ -15,3 +15,14 @@ Upstream attribution (GPL-3.0):
 The original upstream Kotlin/Java implementation was ported to Rust for the
 Horizon native mod SDK. Icon `icon.png` in this package is original artwork
 created for this port and does not copy upstream artwork.
+
+
+--- Full Edition credits ---
+# Credits & Upstream Attribution
+
+MineKUmusic-rs is licensed under **GPL-3.0-only** and is a Rust client port for Horizon 26.3 (desktop & Android).
+
+- **MineKUmusic** (`https://github.com/kuxiaole/MineKUmusic`, v1.9.6, GPL-3.0) by 小乐 — primary upstream reference for protocol, server channel features, multi-source integration, audio DSP, and UI/HUD.
+- **DangoMusic** (`https://github.com/Sorihiko/DangoMusic`, synced through v1.8.0, GPL-3.0) by Sorihiko — original upstream mod architecture and `dangomusic:channel` protocol lineage.
+- **AllMusic** (`https://github.com/Coloryr/AllMusic`, GPL-3.0) by Coloryr — server-side music channel concepts.
+- **MuoniumPlayer** — visual and layout inspiration for the floating player bar, song card, and dynamic island HUD.

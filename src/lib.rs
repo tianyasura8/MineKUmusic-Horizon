@@ -1,1032 +1,1333 @@
-//! MineKUmusic-rs — native Horizon (Minecraft 26.3, Rust engine) port of MineKUmusic (GPL-3.0-only).
-//! Upstream: `kuxiaole / 小乐` (`https://github.com/kuxiaole/MineKUmusic`, tag `v1.9.6`);
-//! lineage Sorihiko DangoMusic + Coloryr AllMusic.
+//! Sunrise 26.3 native client mod entrypoint for **MineKUmusic-rs** (Full Edition).
 //!
-//! - Multi-source search / streaming / lyrics / QR login & cloud-disk support (Netease, QQ, Kugou).
-//! - Full immediate-mode animated music UI (pages, jelly tabs, spring switches, player bar, Tune/EQ/Add/Quality popovers,
-//!   Now Playing vinyl & karaoke page, Party page with QR/share/queue/vote, Settings with HSV color dialog, Track menu).
-//! - Overlays: Dynamic Island, SongCard, song-info pill, cockpit lyrics, 3D world lyrics, acoustic reflection rays.
-//! - Beat-driven entity Dance (`Dance.kt` formulas via `FrameModelPoseEdit`).
-//! - Client commands `/minekumusic` (alias `/music`), hotkeys, 708-entry i18n and update checker (notify-only).
-
-pub mod audio;
-pub mod app_event;
-pub mod i18n;
-pub mod keys;
-pub mod commands;
-pub mod dance;
-pub mod overlay;
-pub mod update;
-mod bus;
-mod config;
-pub mod sources;
-pub mod error;
-pub mod lyric;
-pub mod music;
-pub(crate) mod module_state;
-pub(crate) mod network;
-pub(crate) mod ui;
-pub(crate) mod workers;
+//! Bridges `music-protocol`, `music-sources`, `music-audio`, `music-channel`, and `music-ui`
+//! to Sunrise 26.3 (`sunrise-mod-api` / `mod_api`) for both desktop and Android (`aarch64-linux-android`).
+pub mod music_protocol;
+pub mod music_sources;
+pub mod music_audio;
+pub mod music_channel;
+pub mod music_ui;
+mod worker;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mod_api::{
-    HostBlockStates, ClientDisconnectingEvent, ClientHost, ClientPacketEvent, ClientStoppingEvent, ClientTickPreEvent, CommandEvent,
-    Flow, Hooks, InputKeyEvent, KeyAction, KeyRegistration, LivingModelPosedEvent, LoopContext,
-    MusicEvent, Registrar, RegistrationContext, RenderLevelStage,
-    RenderLevelStageEvent, RegisterClientCommandsEvent, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
+    AudioStreamRef, ClientHost, ClientPacketEvent, ClientPlayerLoggingInEvent,
+    ClientPlayerLoggingOutEvent, ClientSetupEvent, ClientStoppingEvent, ClientTickPreEvent,
+    DrawContext, Flow, GuiLayer, GuiLayerDrawEvent, GuiLayerPlacement, Hooks, Identifier,
+    KeyMappingPreEvent, KeyRegistration, MusicEvent, PayloadBytes, PayloadId, RegisterGuiLayersEvent,
+    Registrar, RegistrationContext, RenderLevelStage, RenderLevelStageEvent,
+    ScreenCharTypedPreEvent, ScreenClosingEvent, ScreenKeyPressedPreEvent,
     ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent,
-    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
+    ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, SoundSource, StreamPlacement, StreamSpec,
+    WorldDepth, WorldText,
+};
+use crate::music_audio::{AudioEngine, EqPreset, PerSongTuning, TARGET_SAMPLE_RATE};
+use crate::music_channel::{ChannelAction, SavedPersonalSession, ServerChannelState};
+use crate::music_protocol::{Assembler, CHANNEL, decode_envelope};
+use crate::music_sources::{AccountProfile, CredentialStore, QrPollStatus, TrackItem};
+use crate::music_ui::renderer::compute_world_lyrics;
+use crate::music_ui::{
+    DragTarget, HitAction, HitZone, MainTab, ModalState, PersonalView, PlayMode, PlayerPopup,
+    ThemePalette, UiAction, UiCanvas, UiConfig, UiState, extract_accent_from_rgba, render_hud,
+    render_main_menu_widget, render_screen,
 };
 
-
-use crate::audio::tuning::SoundTuning;
-use crate::commands::ClientCommand;
-use crate::music::model::{AudioQuality, MusicSource};
+use crate::worker::{BackgroundWorker, WorkerEvent, WorkerTask};
 
 pub const MOD_ID: &str = "minekumusic";
-pub const KEY_OPEN_ID: &str = "open_music";
-pub const KEY_OPEN_DEFAULT: &str = "key.keyboard.m";
+pub const HUD_LAYER_ID: &str = "minekumusic:hud";
+pub const COVER_TEXTURE_ID: &str = "minekumusic:current_cover";
+const KEY_OPEN_PLAYER: &str = "open_player";
+const QR_POLL_INTERVAL_MS: u64 = 2_000;
 
-const MAX_INBOX_DRAIN_PER_TICK: usize = 256;
-
-struct MainState {
-    config: config::runtime::ConfigController,
-    music_settings: music::settings::MusicSettingsState,
-    modules: module_state::ModuleRegistry,
-    inbox_rx: bus::InboxReceiver<app_event::WorkerEvent>,
-    inbound: network::InboundBuffer,
-    sources_service: sources::service::SourceService,
-    room_sampler: audio::env::RoomSampler,
-    env_ctx: audio::env::ListenerEnvironment,
-    tick: u64,
-    translated: bool,
-    server_music: network::server_music::ServerMusic,
-    server_connection_present: bool,
-    ui: ui::MusicUi,
-    hud: overlay::HudState,
-    screen_was_open: bool,
-    ui_initialized_from_config: bool,
-    auto_update_checked: bool,
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
-struct SharedCore {
-    main: Mutex<MainState>,
-    pool: workers::WorkerPool<app_event::WorkerEvent>,
-    inbox_tx: bus::InboxSender<app_event::WorkerEvent>,
-    instance_dir: OnceLock<PathBuf>,
-    playback_active: AtomicBool,
-    applied_player_settings_rev: std::sync::atomic::AtomicU64,
-    in_world: AtomicBool,
-    player: audio::MusicPlayerHandle,
-    pending_close: AtomicBool,
-    pending_open: AtomicBool,
-    shutdown_started: AtomicBool,
-    dance: Mutex<dance::DanceState>,
-    mouse_left_down: AtomicBool,
-    update_result: Arc<Mutex<Option<Result<Option<update::ReleaseInfo>, String>>>>,
-    update_in_flight: Arc<AtomicBool>,
+fn now_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
 }
 
-impl SharedCore {
+fn config_dir() -> PathBuf {
+    PathBuf::from("config").join("minekumusic")
+}
+
+/// Thin adapter wrapping Horizon 26.3's `DrawContext` as `crate::music_ui::UiCanvas`.
+struct HorizonCanvas<'a> {
+    draw: &'a mut dyn DrawContext,
+}
+
+impl UiCanvas for HorizonCanvas<'_> {
+    fn size(&self) -> [f32; 2] {
+        self.draw.size()
+    }
+    fn fill(&mut self, rect: [f32; 4], argb: u32) {
+        self.draw.fill(rect, argb);
+    }
+    fn fill_gradient(&mut self, rect: [f32; 4], top: u32, bottom: u32) {
+        self.draw.fill_gradient(rect, top, bottom);
+    }
+    fn text(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool) {
+        self.draw.text(text, at, argb, shadow);
+    }
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, scale: f32) {
+        self.draw.text_scaled(text, at, argb, shadow, scale);
+    }
+    fn text_width(&self, text: &str) -> f32 {
+        self.draw.text_width(text)
+    }
+    fn sprite(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Option<u32>) -> bool {
+        self.draw.sprite(name, src, dst, tint)
+    }
+    fn blur_behind(&mut self) {
+        self.draw.blur_behind();
+    }
+}
+
+struct ModRuntime {
+    ui: UiState,
+    server: ServerChannelState,
+    assembler: Assembler,
+    credentials: CredentialStore,
+    audio: Arc<Mutex<AudioEngine>>,
+    audio_stream: Option<AudioStreamRef>,
+    audio_running: Arc<AtomicBool>,
+    worker: BackgroundWorker,
+    last_hits: Vec<HitZone>,
+    pending_actions: Vec<UiAction>,
+    pending_open_screen: bool,
+    pending_close_screen: bool,
+    cover_texture_ready: bool,
+    shuffle_seed: u64,
+}
+
+impl ModRuntime {
     fn new() -> Self {
-        let (inbox_tx, inbox_rx) = bus::bounded_channel::<app_event::WorkerEvent>(1024);
-        let pool = workers::WorkerPool::new("minekumusic-bg", 4, 256, inbox_tx.clone())
-            .unwrap_or_else(|_| workers::WorkerPool::disabled());
+        let cfg_path = config_dir().join("config.json");
+        let cred_path = config_dir().join("credentials.json");
+        let config = UiConfig::load(&cfg_path);
+        let credentials = CredentialStore::load(&cred_path);
+
+        let mut audio_engine = AudioEngine::new();
+        audio_engine.dsp.eq.apply_preset(config.eq_preset);
+        for (band, &db) in config.eq_custom_gains_db.iter().enumerate() {
+            if db.abs() > 0.01 {
+                audio_engine.dsp.eq.set_band_db(band, db);
+            }
+        }
+        audio_engine.dsp.normalizer.enabled = config.loudness_normalization;
+        audio_engine.dsp.acoustics.preset = config.acoustics;
+        audio_engine.dsp.master_gain = config.master_volume;
 
         Self {
-            main: Mutex::new(MainState {
-                config: config::runtime::ConfigController::new(),
-                music_settings: music::settings::MusicSettingsState::default(),
-                modules: module_state::ModuleRegistry::new(),
-                inbox_rx,
-                inbound: network::InboundBuffer::new(),
-                sources_service: sources::service::SourceService::new(),
-                room_sampler: audio::env::RoomSampler::default(),
-                env_ctx: audio::env::ListenerEnvironment::default(),
-                tick: 0,
-                translated: false,
-                server_music: network::server_music::ServerMusic::new(),
-                server_connection_present: false,
-                ui: ui::MusicUi::new(MusicSource::Netease, i18n::CHINESE, 100),
-                hud: overlay::HudState::default(),
-                screen_was_open: false,
-                ui_initialized_from_config: false,
-                auto_update_checked: false,
-            }),
-            pool,
-            inbox_tx,
-            instance_dir: OnceLock::new(),
-            playback_active: AtomicBool::new(false),
-            applied_player_settings_rev: std::sync::atomic::AtomicU64::new(0),
-            in_world: AtomicBool::new(false),
-            player: audio::MusicPlayerHandle::new_default(),
-            pending_close: AtomicBool::new(false),
-            pending_open: AtomicBool::new(false),
-            shutdown_started: AtomicBool::new(false),
-            dance: Mutex::new(dance::DanceState::new()),
-            mouse_left_down: AtomicBool::new(false),
-            update_result: Arc::new(Mutex::new(None)),
-            update_in_flight: Arc::new(AtomicBool::new(false)),
+            ui: UiState::new(config),
+            server: ServerChannelState::new(env!("CARGO_PKG_VERSION")),
+            assembler: Assembler::new(),
+            credentials,
+            audio: Arc::new(Mutex::new(audio_engine)),
+            audio_stream: None,
+            audio_running: Arc::new(AtomicBool::new(false)),
+            worker: BackgroundWorker::spawn(),
+            last_hits: Vec::new(),
+            pending_actions: Vec::new(),
+            pending_open_screen: false,
+            pending_close_screen: false,
+            cover_texture_ready: false,
+            shuffle_seed: now_ms().wrapping_mul(6364136223846793005).wrapping_add(1),
         }
     }
 
-    fn lock_main(&self) -> MutexGuard<'_, MainState> {
-        self.main.lock().unwrap_or_else(PoisonError::into_inner)
+    fn next_rand(&mut self) -> usize {
+        self.shuffle_seed = self
+            .shuffle_seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.shuffle_seed >> 33) as usize
     }
 
-    fn ensure_store_from_instance(&self, instance_dir: PathBuf) {
-        let dir = self.instance_dir.get_or_init(|| instance_dir);
-        let music_data = dir.join("music_data");
-        sources::credential::CredentialStore::set_user_dir_override(music_data.clone());
-        let accounts = sources::accounts::global_accounts();
-        accounts.set_dir(music_data);
-        {
-            let mut guard = self.lock_main();
-            guard.server_music.set_settings_file(dir.join("server-music.properties"));
-            guard.sources_service.warm_account_cache(&self.pool, &self.inbox_tx);
-            let store = config::store::ConfigStore::new(dir);
-            guard.config.attach_store(store);
-        }
-        // SoundTuning JSON load off the main thread (reads sound_tuning.json).
-        let tune_dir = dir.clone();
-        let _ = self.pool.submit(move |_ctx| {
-            SoundTuning::global().set_path(&tune_dir);
-            Ok(())
-        });
-    }
-}
-
-impl Default for MineKumusicMod {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-pub struct MineKumusicMod {
-    core: Arc<SharedCore>,
-}
-
-impl MineKumusicMod {
-    pub fn new() -> Self {
-        Self {
-            core: Arc::new(SharedCore::new()),
-        }
-    }
-
-    fn apply_translations(&self, host: &dyn ClientHost) {
-        let en = vec![
-            ("key.minekumusic.open".to_owned(), "Open MineKUmusic".to_owned()),
-            ("key.minekumusic.category".to_owned(), "MineKUmusic".to_owned()),
-        ];
-        let zh = vec![
-            ("key.minekumusic.open".to_owned(), "打开 MineKUmusic 音乐界面".to_owned()),
-            ("key.minekumusic.category".to_owned(), "MineKUmusic".to_owned()),
-        ];
-        let entries: Vec<(String, String)> = en.into_iter().chain(i18n::vanilla_key_entries(i18n::ENGLISH)).collect();
-        let zh_all: Vec<(String, String)> = zh.into_iter().chain(i18n::vanilla_key_entries(i18n::CHINESE)).collect();
-        let ok_en = host.set_translations("en_us", &entries).is_some();
-        let ok_zh = host.set_translations("zh_cn", &zh_all).is_some();
-        if ok_en && ok_zh {
-            self.core.lock_main().translated = true;
-        }
-    }
-
-    fn current_open_binding(&self, host: &dyn ClientHost) -> (String, u32) {
-        if let Some(bind) = host
-            .all_keybinds()
-            .into_iter()
-            .find(|k| k.owner == MOD_ID && k.id == KEY_OPEN_ID)
-        {
-            return (bind.key, bind.modifiers);
-        }
-        (KEY_OPEN_DEFAULT.to_owned(), 0)
-    }
-
-    fn is_our_screen(&self, host: &dyn ClientHost) -> bool {
-        host.mod_screen() == Some(MOD_ID)
-    }
-
-    fn trigger_update_check(&self) {
-        if self.core.update_in_flight.swap(true, Ordering::AcqRel) {
+    fn start_audio_feeder(&mut self, host: &mut dyn ClientHost) {
+        if self.audio_stream.is_some() {
             return;
         }
-        let out_slot = Arc::clone(&self.core.update_result);
-        let done_flag = Arc::clone(&self.core.update_in_flight);
-        let current = env!("CARGO_PKG_VERSION").to_owned();
-        let submit = self.core.pool.submit(move |_ctx| {
-            let r = update::fetch_newer_release(&current, 10);
-            *out_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
-            done_flag.store(false, Ordering::Release);
-            Ok(())
-        });
-        if submit.is_err() {
-            self.core.update_in_flight.store(false, Ordering::Release);
-        }
-    }
-
-    fn handle_tick(&self, host: &mut dyn ClientHost) {
-        let need_tr = self.core.lock_main().translated == false;
-        if need_tr {
-            self.apply_translations(host);
-        }
-        let tick = { let mut g = self.core.lock_main(); g.tick = g.tick.saturating_add(1); g.tick };
-        let now_ms = network::protocol::monotonic_ms();
-        let screen_open_now = host.mod_screen().is_some();
-        if !screen_open_now {
-            self.core.pending_close.store(false, Ordering::Relaxed);
-        }
-
-        let mut trigger_auto_update = false;
-        {
-            let mut guard = self.core.lock_main();
-            let MainState {
-                config, music_settings, modules, inbox_rx, sources_service, ui,
-                server_music, ui_initialized_from_config, screen_was_open, auto_update_checked, ..
-            } = &mut *guard;
-            let pool = &self.core.pool;
-            let inbox_tx = &self.core.inbox_tx;
-            let mut events = Vec::new();
-            inbox_rx.drain(MAX_INBOX_DRAIN_PER_TICK, |ev| events.push(ev));
-            for ev in events {
-                match ev {
-                    app_event::WorkerEvent::Source(sev) => sources_service.handle_event(*sev),
-                    other => config.handle_event(other, tick, pool, inbox_tx, modules),
-                }
-            }
-            config.on_tick(tick, pool, inbox_tx, modules);
-            music_settings.sync_from_tree(config.tree());
-            let _ = modules.drain_transitions();
-
-            if !*ui_initialized_from_config {
-                *ui_initialized_from_config = true;
-                let src = MusicSource::from_ordinal(config.tree().get_int("NeteaseMusic", "musicSource").unwrap_or(0));
-                let lang = i18n::default_language(host.client_session().client_language().as_deref());
-                let font_size = config.tree().get_int("NeteaseMusic", "fontSize").unwrap_or(100);
-                ui.library.sync_source(src);
-                ui.library.source = src;
-                ui.lang = lang;
-                ui.font_scale = (font_size as f32 / 100.0).clamp(0.8, 1.2);
-            }
-            if screen_open_now && !*screen_was_open {
-                    let deps = ui::context::UiDeps {
-                    config, server: server_music, sources: sources_service, modules, tick,
-                    player: &self.core.player, pool, inbox_tx, now_ms,
-                };
-                ui.on_open(now_ms, &deps);
-            }
-            *screen_was_open = screen_open_now;
-            let speed_locked = server_music.joined || config.tree().get_bool("NeteaseMusic", "speedLocked").unwrap_or(false);
-            self.core.player.set_speed_locked(speed_locked);
-
-            {
-                let mut deps = ui::context::UiDeps {
-                    config, server: server_music, sources: sources_service, modules, tick,
-                    player: &self.core.player, pool, inbox_tx, now_ms,
-                };
-                ui.tick_main(host, &mut deps);
-            }
-
-            if !*auto_update_checked && tick >= 200 {
-                *auto_update_checked = true;
-                if config.tree().get_bool("NeteaseMusic", "checkUpdates").unwrap_or(true) {
-                    trigger_auto_update = true;
-                }
-            }
-        }
-
-        // Poll completed background update check (stored in a mutex slot by trigger_update_check).
-        let finished = self.core.update_result.lock().ok().and_then(|mut g| g.take());
-        if let Some(res) = finished {
-            let text = match &res {
-                Ok(Some(rel)) => format!("New version available: {}", rel.version),
-                Ok(None) => format!("MineKUmusic-rs {} (up to date)", env!("CARGO_PKG_VERSION")),
-                Err(e) => format!("Update check failed: {e}"),
-            };
-            let mut guard = self.core.lock_main();
-            let mut notify = true;
-            if let Ok(Some(rel)) = &res {
-                if guard.hud.notified_update_version == rel.version {
-                    notify = false;
-                }
-                guard.hud.notified_update_version = rel.version.clone();
-            }
-            guard.ui.update_status = text.clone();
-            drop(guard);
-            if notify {
-                let _ = host.add_toast({
-                    let mut t = mod_api::ModToast::new(mod_api::Text::literal("MineKUmusic"));
-                    t.description = Some(mod_api::Text::literal(text));
-                    t.display_time = Some(4000);
-                    t.token = Some("minekumusic:update".to_owned());
-                    t
-                });
-            }
-        }
-
-        let manual_pending = {
-            let guard = self.core.lock_main();
-            guard.ui.update_status == "Checking GitHub releases..."
-        };
-        if trigger_auto_update || manual_pending {
-            self.trigger_update_check();
-        }
-
-        self.service_player_main_thread(host);
-        self.service_server_music_main_thread(host);
-    }
-
-    fn service_server_music_main_thread(&self, host: &dyn ClientHost) {
-        let in_world = self.core.in_world.load(Ordering::Acquire);
-        let (server_present, can_send) = if in_world {
-            let session_ok = host.client_session().client_server().is_some();
-            let chan = mod_api::PayloadId(network::MUSIC_CHANNEL.to_owned());
-            (session_ok, session_ok && host.has_channel(&chan))
-        } else {
-            (false, false)
-        };
-        let chan = mod_api::PayloadId(network::MUSIC_CHANNEL.to_owned());
-        let outbound: Vec<Vec<u8>>;
-        {
-            let mut guard = self.core.lock_main();
-            if server_present {
-                if !guard.server_connection_present {
-                    guard.server_music.connection_opened();
-                    guard.server_connection_present = true;
-                }
-                let ready = guard.server_music.transport_ready();
-                if can_send && !ready {
-                    guard.server_music.play_ready(network::protocol::monotonic_ms());
-                } else if !can_send && ready {
-                    guard.server_music.configuration_phase();
-                }
-                for _ in 0..64 {
-                    let Some(frame) = guard.inbound.pop(network::MUSIC_CHANNEL) else { break };
-                    guard.server_music.receive(&frame, &self.core.player);
-                }
-                guard.server_music.tick(&self.core.player);
-            } else if guard.server_connection_present || guard.server_music.connected || guard.server_music.joined {
-                guard.server_music.disconnected(&self.core.player);
-                guard.server_connection_present = false;
-            }
-            if guard.server_music.consume_menu_request(network::protocol::monotonic_ms()) {
-                self.core.pending_open.store(true, Ordering::Release);
-            }
-            if let Some((path, content)) = guard.server_music.take_settings_write() {
-                let (pool_path, pool_content) = (path.clone(), content.clone());
-                let submit_res = self.core.pool.submit(move |_ctx| {
-                    if let Some(parent) = pool_path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    let tmp = pool_path.with_extension("properties.tmp");
-                    std::fs::write(&tmp, &pool_content)?;
-                    std::fs::rename(&tmp, &pool_path)?;
-                    Ok(())
-                });
-                if submit_res.is_err() {
-                    let _ = std::thread::Builder::new()
-                        .name("minekumusic-settings".to_owned())
-                        .spawn(move || {
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+        let spec = StreamSpec::new(TARGET_SAMPLE_RATE, 2, SoundSource::Records)
+            .with_placement(StreamPlacement::Flat)
+            .with_volume(1.0)
+            .with_prebuffer_ms(120);
+        match host.open_audio_stream(&spec) {
+            Ok(stream) => {
+                self.audio_running.store(true, Ordering::SeqCst);
+                let running = Arc::clone(&self.audio_running);
+                let engine = Arc::clone(&self.audio);
+                let feeder_stream = Arc::clone(&stream);
+                let _ = thread::Builder::new()
+                    .name("minekumusic-pcm-feeder".into())
+                    .spawn(move || {
+                        let mut pcm_buf = Vec::with_capacity(2048);
+                        while running.load(Ordering::Relaxed) {
+                            if feeder_stream.buffered_ms() < 180 {
+                                let frames = {
+                                    let mut guard = engine.lock().unwrap();
+                                    guard.render_pcm_i16(960, &mut pcm_buf)
+                                };
+                                if frames > 0 {
+                                    let _ = feeder_stream.push(&pcm_buf);
+                                    continue;
+                                }
                             }
-                            let tmp = path.with_extension("properties.tmp");
-                            if std::fs::write(&tmp, &content).is_ok() {
-                                let _ = std::fs::rename(&tmp, &path);
-                            }
-                        });
-                }
-            }
-            outbound = guard.server_music.drain_outbox(64);
-        }
-        for frame in outbound {
-            if host.queue_payload_to_server(&chan, mod_api::PayloadBytes(frame)).is_err() {
-                break;
-            }
-        }
-    }
-
-    fn service_player_main_thread(&self, host: &mut dyn ClientHost) {
-        self.core.player.service_main_thread(host);
-        let (snap_opt, rev) = {
-            let guard = self.core.lock_main();
-            (guard.music_settings.snapshot.clone(), guard.music_settings.revision)
-        };
-        if rev != 0 && rev != self.core.applied_player_settings_rev.load(Ordering::Acquire) {
-            if let Some(snap) = snap_opt.as_ref() {
-                self.core.player.set_volume(snap.volume);
-                self.core.player.set_shuffle(snap.shuffle);
-                self.core.player.set_repeat_one(snap.repeat_one);
-                self.core.player.set_normalize(snap.normalize);
-                self.core.player.set_default_quality(snap.audio_quality);
-            }
-            self.core.applied_player_settings_rev.store(rev, Ordering::Release);
-        }
-
-        let psnap = self.core.player.snapshot();
-        self.core.playback_active.store(psnap.state == audio::PlayState::Playing, Ordering::Release);
-
-        let env_enabled = snap_opt.as_ref().map(|s| s.env_audio).unwrap_or(true) && psnap.state == audio::PlayState::Playing;
-        let mut room_for_targets = None;
-        if env_enabled && self.core.in_world.load(Ordering::Acquire) {
-            if let Some(level) = host.client_session().client_level() {
-                if let Some(cam) = host.camera() {
-                    let pos_i = [cam.position[0].floor() as i32, cam.position[1].floor() as i32, cam.position[2].floor() as i32];
-                    let sky = level.can_see_sky(host, pos_i).unwrap_or(true);
-                    let rain = if level.is_raining_at(host, pos_i).unwrap_or(false) { 1.0 } else { 0.0 };
-                    self.core.lock_main().env_ctx = audio::env::ListenerEnvironment {
-                        underwater: false,
-                        sky_visible: sky,
-                        enclosure: 0.0,
-                        rain,
-                    };
-                    let mut guard = self.core.lock_main();
-                    let tick_now = guard.tick;
-                    guard.room_sampler.update(true, cam.position, cam.yaw as f32, tick_now, &|bx, by, bz| {
-                        let Some(st) = level.block_state(host, [bx, by, bz]) else { return 0.1 };
-                        let bs = host.block_states();
-                        let air = bs.is_air(st).unwrap_or(false);
-                        let repl = bs.replaceable(st).unwrap_or(false);
-                        let non_solid = match bs.collision(st) {
-                            Some(mod_api::StateCollision::Fixed(v)) | Some(mod_api::StateCollision::Contextual(v)) => v.is_empty(),
-                            _ => true,
-                        };
-                        if air || repl {
-                            return -1.0;
+                            thread::sleep(Duration::from_millis(12));
                         }
-                        let (step_id, break_id) = bs
-                            .sound(st)
-                            .map(|bs| (bs.step.to_string(), bs.break_sound.to_string()))
-                            .unwrap_or_default();
-                        audio::env::absorption_for_block(&step_id, &break_id, non_solid, air)
                     });
-                    room_for_targets = guard.room_sampler.room;
-                }
+                self.audio_stream = Some(stream);
             }
-        } else {
-            self.core.lock_main().room_sampler.clear();
-        }
-        let env_ctx = self.core.lock_main().env_ctx;
-        let targets = audio::env::compute_targets(env_enabled, true, 1.0, Some(&env_ctx), room_for_targets.as_ref());
-        self.core.player.set_env_targets(targets);
-    }
-
-    fn handle_input_key(&self, host: &mut dyn ClientHost, event: &InputKeyEvent<'_>) {
-        // Dance tap button tracking (left mouse button)
-        if event.key == "key.mouse.left" {
-            let down = matches!(event.action, KeyAction::Press | KeyAction::Repeat);
-            let prev = self.core.mouse_left_down.swap(down, Ordering::AcqRel);
-            let in_game = host.current_screen().is_none() && host.mod_screen().is_none();
-            let pos = self.core.player.position_ms();
-            let playing = self.core.player.snapshot().state == audio::PlayState::Playing;
-            let mut d = self.core.dance.lock().unwrap_or_else(PoisonError::into_inner);
-            d.tap_tick(down, in_game, playing, pos, network::protocol::monotonic_ms());
-            if !d.enabled && prev {
-                self.core.mouse_left_down.store(false, Ordering::Release);
+            Err(err) => {
+                log::warn!("MineKUmusic: failed to open Sunrise audio stream: {err:?}");
             }
-            return;
-        }
-
-        if !matches!(event.action, KeyAction::Press) {
-            return;
-        }
-
-        let tree = {
-            let guard = self.core.lock_main();
-            guard.config.tree().clone()
-        };
-        let lwjgl_code = {
-            let c = keys::from_glfw(event.raw_code as i32);
-            if c != 0 { c } else { keys::from_minecraft_key(event.key, event.raw_code) }
-        };
-        let custom_open = tree.get_int("NeteaseMusic", "openKey").unwrap_or(50);
-        let (bound_key, bound_mods) = self.current_open_binding(host);
-        let vanilla_match = event.key == bound_key.as_str() && (bound_mods == 0 || (event.modifiers & 0x07) == (bound_mods & 0x07));
-
-        if self.is_our_screen(host) {
-            // Close screen via custom open key (when not typing in text field)
-            if custom_open > 0 && lwjgl_code == custom_open {
-                let close = {
-                    let mut guard = self.core.lock_main();
-                    let now_ms = network::protocol::monotonic_ms();
-                    guard.ui.request_close(now_ms);
-                    true
-                };
-                if close { return; }
-            }
-            return;
-        }
-
-        if !(host.current_screen().is_none() && host.mod_screen().is_none()) {
-            return;
-        }
-
-        // In-game hotkeys
-        if vanilla_match || (custom_open > 0 && lwjgl_code == custom_open) {
-            let _ = host.mod_screen_open(MOD_ID);
-            return;
-        }
-
-        let k = |name: &str| tree.get_int("NeteaseMusic", name).unwrap_or(0);
-        if lwjgl_code != 0 && lwjgl_code == k("keyPause") {
-            let mut guard = self.core.lock_main();
-            let _now_ms = network::protocol::monotonic_ms();
-            guard.server_music.toggle_pause(&self.core.player);
-        } else if lwjgl_code != 0 && lwjgl_code == k("keyPrev") {
-            if !self.core.lock_main().server_music.joined {
-                self.core.player.prev();
-            }
-        } else if lwjgl_code != 0 && lwjgl_code == k("keyNext") {
-            let mut guard = self.core.lock_main();
-            if !guard.server_music.next(network::protocol::monotonic_ms()) {
-                drop(guard);
-                self.core.player.next();
-            }
-        } else if lwjgl_code != 0 && (lwjgl_code == k("keyVolUp") || lwjgl_code == k("keyVolDown")) {
-            let cur = tree.get_float("NeteaseMusic", "volume").unwrap_or(0.2);
-            let v = (cur + if lwjgl_code == k("keyVolUp") { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
-            self.core.player.set_volume(v);
-            {
-                let mut guard = self.core.lock_main();
-                let tick = guard.tick;
-                guard.config.set_setting_value("NeteaseMusic", "volume", &serde_json::json!(v), tick);
-            }
-            let mut toast = mod_api::ModToast::new(mod_api::Text::literal(format!("Volume: {}%", (v * 100.0).round() as i32)));
-            toast.display_time = Some(1200);
-            toast.token = Some("minekumusic:volume".to_owned());
-            host.add_toast(toast);
-        } else if lwjgl_code != 0 && lwjgl_code == k("keyLyrics") {
-            let mut guard = self.core.lock_main();
-            let tick = guard.tick;
-            let next = !guard.config.tree().get_bool("Lyrics", "worldMode").unwrap_or(true);
-            guard.config.set_setting_value("Lyrics", "worldMode", &serde_json::Value::Bool(next), tick);
         }
     }
 
-    fn execute_client_command(&self, cmd: ClientCommand, _host: &mut dyn ClientHost) -> Vec<String> {
-        let now_ms = network::protocol::monotonic_ms();
-        match cmd {
-            ClientCommand::Help(topic) => commands::help_lines(topic.as_deref()),
-            ClientCommand::Open => {
-                self.core.pending_open.store(true, Ordering::Release);
-                vec!["Opening MineKUmusic...".to_owned()]
-            }
-            ClientCommand::Join => {
-                let mut g = self.core.lock_main();
-                if g.server_music.available {
-                    if !g.server_music.joined { g.server_music.join(now_ms); }
-                    vec!["Joining server music channel...".to_owned()]
+    fn stop_audio_feeder(&mut self) {
+        self.audio_running.store(false, Ordering::SeqCst);
+        if let Some(stream) = self.audio_stream.take() {
+            stream.stop();
+        }
+        if let Ok(mut eng) = self.audio.lock() {
+            eng.stop();
+        }
+    }
+
+    fn advance_personal_queue(&mut self) {
+        if self.ui.personal_queue.is_empty() || self.server.joined {
+            return;
+        }
+        let len = self.ui.personal_queue.len();
+        self.ui.personal_queue_index = match self.ui.play_mode {
+            PlayMode::RepeatOne => self.ui.personal_queue_index.min(len - 1),
+            PlayMode::Sequence => (self.ui.personal_queue_index + 1) % len,
+            PlayMode::Shuffle => {
+                if len <= 1 {
+                    0
                 } else {
-                    vec!["Server does not have a music plugin channel attached".to_owned()]
+                    self.next_rand() % len
                 }
             }
-            ClientCommand::Leave => {
-                let mut g = self.core.lock_main();
-                g.server_music.leave(now_ms, &self.core.player);
-                vec!["Left server music party".to_owned()]
-            }
-            ClientCommand::Queue(p) => {
-                let mut g = self.core.lock_main();
-                if !g.server_music.joined {
-                    return vec!["Not in party — use /minekumusic join first".to_owned()];
+        };
+        let next = self.ui.personal_queue[self.ui.personal_queue_index].clone();
+        self.play_personal_track(next);
+    }
+
+    fn execute_channel_actions(&mut self, host: &mut dyn ClientHost, actions: Vec<ChannelAction>) {
+        let payload_id = PayloadId(CHANNEL.to_owned());
+        let now = now_ms();
+        for action in actions {
+            match action {
+                ChannelAction::SendFrames(frames) => {
+                    for frame in frames {
+                        let _ = host.send_payload_to_server(&payload_id, PayloadBytes(frame));
+                    }
                 }
-                g.server_music.request_queue(p, now_ms);
-                vec![format!("Requested queue page {} (open /minekumusic Party tab to view)", p + 1)]
+                ChannelAction::PlayServerAudio {
+                    delivery,
+                    start_pos_ms,
+                } => {
+                    let song_key = delivery
+                        .song
+                        .as_ref()
+                        .map(|s| s.key())
+                        .unwrap_or_else(|| delivery.entry_id.clone());
+                    let cached = self
+                        .audio
+                        .lock()
+                        .ok()
+                        .and_then(|eng| eng.prefetch.get(&song_key));
+                    if let Some(audio) = cached {
+                        if let Ok(mut eng) = self.audio.lock() {
+                            eng.load_track(song_key, audio, start_pos_ms, false);
+                        }
+                        if let Some(np) = &self.server.snapshot.now_playing {
+                            self.ui.current_track_title = np.track.title.clone();
+                            self.ui.current_track_artist = np.track.artist.clone();
+                            self.ui.current_track_album = np.track.album.clone();
+                            if let Some(url) = &np.track.cover_url {
+                                self.worker.submit(WorkerTask::FetchCoverArt { url: url.clone() });
+                            }
+                        }
+                    } else {
+                        self.worker.submit(WorkerTask::DownloadServerAudio {
+                            delivery,
+                            start_pos_ms,
+                            is_prefetch: false,
+                        });
+                    }
+                }
+                ChannelAction::PrefetchServerAudio(delivery) => {
+                    self.worker.submit(WorkerTask::DownloadServerAudio {
+                        delivery,
+                        start_pos_ms: 0,
+                        is_prefetch: true,
+                    });
+                }
+                ChannelAction::ResyncAudio(target_pos_ms) => {
+                    if let Ok(mut eng) = self.audio.lock() {
+                        eng.seek_ms(target_pos_ms);
+                    }
+                }
+                ChannelAction::StopServerAudio => {
+                    if let Ok(mut eng) = self.audio.lock() {
+                        eng.stop();
+                    }
+                }
+                ChannelAction::SavePersonalSession => {
+                    if let Some(track) = self.ui.personal_queue.get(self.ui.personal_queue_index).cloned() {
+                        let (pos, playing) = self
+                            .audio
+                            .lock()
+                            .map(|e| (e.position_ms(), e.is_actively_playing()))
+                            .unwrap_or((0, false));
+                        self.server.saved_personal = Some(SavedPersonalSession {
+                            track,
+                            position_ms: pos,
+                            was_playing: playing,
+                        });
+                    }
+                }
+                ChannelAction::RestorePersonalSession(saved) => {
+                    if saved.was_playing {
+                        let cookie = self
+                            .credentials
+                            .cookie(saved.track.song.source)
+                            .map(str::to_owned);
+                        self.worker.submit(WorkerTask::ResolveAndDownloadPersonal {
+                            track: saved.track,
+                            quality: self.ui.config.preferred_quality,
+                            cookie,
+                        });
+                    }
+                }
+                ChannelAction::OpenUi { tab } => {
+                    if tab.as_deref() == Some("server") {
+                        self.ui.main_tab = MainTab::Server;
+                    }
+                    let _ = host.mod_screen_open(MOD_ID);
+                }
+                ChannelAction::Notify { message, is_error } => {
+                    self.ui.push_toast(message, is_error, now);
+                }
             }
-            ClientCommand::History(p) => {
-                let mut g = self.core.lock_main();
-                g.server_music.request_history(p, now_ms);
-                vec![format!("Requested history page {} (Party -> History tab)", p + 1)]
+        }
+    }
+
+    fn execute_ui_action(&mut self, host: &mut dyn ClientHost, action: UiAction) {
+        let now = now_ms();
+        match action {
+            UiAction::CloseScreen => {
+                host.mod_screen_close(MOD_ID);
             }
-            ClientCommand::SearchPage(p) => {
-                let mut g = self.core.lock_main();
-                g.server_music.search_page(p, now_ms);
-                vec![format!("Requested search page {}", p + 1)]
+            UiAction::TogglePlayPause => {
+                if let Ok(mut eng) = self.audio.lock() {
+                    if eng.is_actively_playing() {
+                        eng.pause();
+                    } else {
+                        eng.resume();
+                    }
+                }
             }
-            ClientCommand::Search(q) => {
-                let mut g = self.core.lock_main();
-                if g.server_music.available {
-                    g.server_music.search(&q, 0, now_ms);
-                    vec![format!("Searching party tracks for '{q}' — open /minekumusic Party tab to view results")]
+            UiAction::TogglePlayMode => {
+                self.ui.play_mode = self.ui.play_mode.next();
+                self.ui.push_toast(format!("播放模式：{}", self.ui.play_mode.label()), false, now);
+            }
+            UiAction::NextTrack => {
+                self.advance_personal_queue();
+            }
+            UiAction::PrevTrack => {
+                if !self.ui.personal_queue.is_empty() && !self.server.joined {
+                    let len = self.ui.personal_queue.len();
+                    self.ui.personal_queue_index = (self.ui.personal_queue_index + len - 1) % len;
+                    let prev = self.ui.personal_queue[self.ui.personal_queue_index].clone();
+                    self.play_personal_track(prev);
+                }
+            }
+            UiAction::SeekRatio(ratio) => {
+                if self.server.joined {
+                    self.ui.push_toast("全服频道进度由服务器统一同步", false, now);
+                } else if let Ok(mut eng) = self.audio.lock() {
+                    let target = ((eng.duration_ms() as f32) * ratio.clamp(0.0, 1.0)) as u64;
+                    eng.seek_ms(target);
+                }
+            }
+            UiAction::SetVolume(vol) => {
+                self.ui.config.master_volume = vol.clamp(0.0, 2.0);
+                if let Ok(mut eng) = self.audio.lock() {
+                    eng.dsp.master_gain = self.ui.config.master_volume;
+                }
+            }
+            UiAction::SetQuality(q) => {
+                self.ui.config.preferred_quality = q;
+                self.ui.popup = PlayerPopup::None;
+                let _ = self.ui.config.save(&config_dir().join("config.json"));
+            }
+            UiAction::SetEqPreset(preset) => {
+                self.ui.config.eq_preset = preset;
+                self.ui.config.eq_custom_gains_db = preset.gains_db();
+                if let Ok(mut eng) = self.audio.lock() {
+                    eng.dsp.eq.apply_preset(preset);
+                }
+                let _ = self.ui.config.save(&config_dir().join("config.json"));
+            }
+            UiAction::SetEqBand { band, gain_db } => {
+                if band < 10 {
+                    let clamped = gain_db.clamp(-12.0, 12.0);
+                    self.ui.config.eq_custom_gains_db[band] = clamped;
+                    if let Ok(mut eng) = self.audio.lock() {
+                        eng.dsp.eq.set_band_db(band, clamped);
+                    }
+                }
+            }
+            UiAction::ResetEq => {
+                self.ui.config.eq_preset = EqPreset::Flat;
+                self.ui.config.eq_custom_gains_db = [0.0; 10];
+                if let Ok(mut eng) = self.audio.lock() {
+                    eng.dsp.eq.apply_preset(EqPreset::Flat);
+                }
+                let _ = self.ui.config.save(&config_dir().join("config.json"));
+            }
+            UiAction::SetTuning(tuning) => {
+                self.ui.current_tuning = tuning;
+                if let Ok(mut eng) = self.audio.lock() {
+                    eng.set_tuning(tuning, !self.server.joined);
+                }
+            }
+            UiAction::SetAcoustics(ac) => {
+                self.ui.config.acoustics = ac;
+                if let Ok(mut eng) = self.audio.lock() {
+                    eng.dsp.acoustics.preset = ac;
+                }
+                let _ = self.ui.config.save(&config_dir().join("config.json"));
+            }
+            UiAction::PlayPersonalTrack(track) => {
+                if self.server.joined {
+                    self.ui.modal = ModalState::PersonalPlayConfirm { pending_track: track };
+                    return;
+                }
+                self.start_personal_playback(track);
+            }
+            UiAction::ConfirmPersonalPlay(track) => {
+                self.ui.modal = ModalState::None;
+                if self.server.joined {
+                    let acts = self.server.leave_channel();
+                    self.execute_channel_actions(host, acts);
+                }
+                self.start_personal_playback(track);
+            }
+            UiAction::EnqueuePersonalTrack(track) => {
+                self.ui.modal = ModalState::None;
+                if !self.ui.personal_queue.iter().any(|t| t.song == track.song) {
+                    self.ui.personal_queue.push(track.clone());
+                    self.ui.push_toast(format!("已加入队列：{}", track.title), false, now);
                 } else {
-                    g.ui.library.do_search(&q, &self.core.pool);
-                    self.core.pending_open.store(true, Ordering::Release);
-                    vec![format!("Searching library for '{q}'")]
+                    self.ui.push_toast("该曲目已在播放队列中", false, now);
                 }
             }
-            ClientCommand::Request(q) => {
-                let mut g = self.core.lock_main();
-                if !g.server_music.available {
-                    return vec!["No server music channel available".to_owned()];
-                }
-                if let Some(mt) = g.server_music.search_results.iter().find(|t| t.name.contains(&q)).cloned() {
-                    g.server_music.request_message_track(&mt, now_ms);
-                    return vec![format!("Requested '{}'", mt.name)];
-                }
-                g.server_music.search(&q, 0, now_ms);
-                vec![format!("Searching '{q}' on server; results open in Party tab — run /minekumusic request {q} again after results load to request top match")]
-            }
-            ClientCommand::Withdraw(id) => {
-                let mut g = self.core.lock_main();
-                g.server_music.withdraw(&id, now_ms);
-                vec![format!("Withdraw requested for entry {id}")]
-            }
-            ClientCommand::Vote => {
-                let mut g = self.core.lock_main();
-                if !g.server_music.joined { return vec!["Not in party — /minekumusic join first".to_owned()]; }
-                g.server_music.vote(now_ms);
-                vec!["Vote cast".to_owned()]
-            }
-            ClientCommand::PauseToggle => {
-                let mut g = self.core.lock_main();
-                g.server_music.toggle_pause(&self.core.player);
-                vec!["Toggled pause".to_owned()]
-            }
-            ClientCommand::Resume => {
-                let mut g = self.core.lock_main();
-                if g.server_music.channel_paused() || self.core.player.snapshot().state == audio::PlayState::Paused {
-                    g.server_music.toggle_pause(&self.core.player);
-                }
-                vec!["Resumed".to_owned()]
-            }
-            ClientCommand::Skip | ClientCommand::Next => {
-                let mut g = self.core.lock_main();
-                let now = now_ms;
-                if !g.server_music.next(now) {
-                    drop(g);
-                    self.core.player.next();
-                    vec!["Next track".to_owned()]
-                } else {
-                    vec!["Skip vote / next sent to server".to_owned()]
+            UiAction::PlayQueueIndex(idx) => {
+                if let Some(track) = self.ui.personal_queue.get(idx).cloned() {
+                    self.ui.personal_queue_index = idx;
+                    if self.server.joined {
+                        self.ui.modal = ModalState::PersonalPlayConfirm { pending_track: track };
+                    } else {
+                        self.play_personal_track(track);
+                    }
                 }
             }
-            ClientCommand::Prev => {
-                if !self.core.lock_main().server_music.joined {
-                    self.core.player.prev();
-                    vec!["Previous track".to_owned()]
-                } else {
-                    vec!["Previous is not available while in server party".to_owned()]
+            UiAction::RemoveQueueIndex(idx) => {
+                if idx < self.ui.personal_queue.len() {
+                    self.ui.personal_queue.remove(idx);
+                    if self.ui.personal_queue_index >= self.ui.personal_queue.len()
+                        && !self.ui.personal_queue.is_empty()
+                    {
+                        self.ui.personal_queue_index = self.ui.personal_queue.len() - 1;
+                    }
                 }
             }
-            ClientCommand::Volume(v) => {
-                let vf = v as f32 / 100.0;
-                self.core.player.set_volume(vf);
-                let mut g = self.core.lock_main();
-                let tick = g.tick;
-                g.config.set_setting_value("NeteaseMusic", "volume", &serde_json::json!(vf), tick);
-                vec![format!("Volume set to {v}%")]
+            UiAction::ClearQueue => {
+                self.ui.personal_queue.clear();
+                self.ui.personal_queue_index = 0;
             }
-            ClientCommand::LyricsToggle => {
-                let mut g = self.core.lock_main();
-                let tick = g.tick;
-                let next = !g.config.tree().get_bool("Lyrics", "worldMode").unwrap_or(true);
-                g.config.set_setting_value("Lyrics", "worldMode", &serde_json::Value::Bool(next), tick);
-                vec![format!("3D world lyrics: {}", if next { "ON" } else { "OFF" })]
-            }
-            ClientCommand::Quality(q) => {
-                let aq = AudioQuality::from_ordinal(q);
-                self.core.player.set_default_quality(aq);
-                let mut g = self.core.lock_main();
-                let tick = g.tick;
-                g.config.set_setting_value("NeteaseMusic", "audioQuality", &serde_json::json!(q), tick);
-                vec![format!("Preferred quality: {}", aq.label())]
-            }
-            ClientCommand::Login(src) => {
-                let s = MusicSource::from_key(&src).unwrap_or_else(|| match src.to_ascii_lowercase().as_str() {
-                    "qq" => MusicSource::Qq,
-                    "kugou" => MusicSource::Kugou,
-                    _ => MusicSource::Netease,
+            UiAction::SearchPersonal { source, query } => {
+                let cookie = self.credentials.cookie(source).map(str::to_owned);
+                self.worker.submit(WorkerTask::SearchPersonal {
+                    source,
+                    query,
+                    cookie,
                 });
-                {
-                    let mut g = self.core.lock_main();
-                    let now = network::protocol::monotonic_ms();
-                    let MainState { ui, config, server_music, sources_service, modules, tick, .. } = &mut *g;
-                    ui.login_visible = true;
-                    ui.login_source_tab = s;
-                    let lang = ui.lang;
-                    let mut deps = ui::context::UiDeps {
-                        config, server: server_music, sources: sources_service, modules, tick: *tick,
-                        player: &self.core.player, pool: &self.core.pool, inbox_tx: &self.core.inbox_tx, now_ms: now,
-                    };
-                    let mut clip: Option<String> = None;
-                    let mut env = deps.env(&mut clip, lang);
-                    ui.start_qr_for_source(s, &mut env);
+            }
+            UiAction::LoadPersonalPlaylists => {
+                if let Some(acc) = self.credentials.get(self.ui.active_source) {
+                    self.worker.submit(WorkerTask::LoadPlaylists {
+                        source: self.ui.active_source,
+                        user_id: acc.user_id.clone(),
+                        cookie: acc.cookie.clone(),
+                    });
+                } else {
+                    self.ui.push_toast("请先扫码登录该音源以查看个人歌单", true, now);
                 }
-                self.core.pending_open.store(true, Ordering::Release);
-                vec![format!("Opening {} QR login", s.label())]
+            }
+            UiAction::OpenPersonalPlaylist { id, name } => {
+                self.ui.active_playlist_name = name;
+                self.ui.personal_view = PersonalView::PlaylistTracks;
+                self.ui.reset_scroll();
+                let cookie = self.credentials.cookie(self.ui.active_source).map(str::to_owned);
+                self.worker.submit(WorkerTask::LoadPlaylistTracks {
+                    source: self.ui.active_source,
+                    playlist_id: id,
+                    cookie,
+                });
+            }
+            UiAction::LoadDailyRecommend => {
+                if let Some(cookie) = self.credentials.cookie(self.ui.active_source) {
+                    self.worker.submit(WorkerTask::LoadDailyRecommend {
+                        source: self.ui.active_source,
+                        cookie: cookie.to_owned(),
+                    });
+                } else {
+                    self.ui.push_toast("请先扫码登录该音源以查看每日推荐", true, now);
+                }
+            }
+            UiAction::LoadPersonalFm => {
+                if let Some(cookie) = self.credentials.cookie(self.ui.active_source) {
+                    self.worker.submit(WorkerTask::LoadPersonalFm {
+                        source: self.ui.active_source,
+                        cookie: cookie.to_owned(),
+                    });
+                } else {
+                    self.ui.push_toast("请先扫码登录该音源以开启私人FM", true, now);
+                }
+            }
+            UiAction::LoadCloudDisk => {
+                if let Some(cookie) = self.credentials.cookie(self.ui.active_source) {
+                    self.worker.submit(WorkerTask::LoadCloudDisk {
+                        source: self.ui.active_source,
+                        cookie: cookie.to_owned(),
+                    });
+                } else {
+                    self.ui.push_toast("请先扫码登录以访问云盘", true, now);
+                }
+            }
+            UiAction::StartPersonalQrLogin(source) => {
+                self.ui.qr_status_text = "正在生成登录二维码...".to_owned();
+                self.worker.submit(WorkerTask::StartQrLogin {
+                    source,
+                    for_server: false,
+                });
+            }
+            UiAction::StartServerQrLogin(source) => {
+                self.ui.qr_status_text = "正在生成全服 VIP 共享二维码...".to_owned();
+                self.worker.submit(WorkerTask::StartQrLogin {
+                    source,
+                    for_server: true,
+                });
+            }
+            UiAction::JoinServerChannel => {
+                let acts = self.server.join_channel(None);
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::LeaveServerChannel => {
+                let acts = self.server.leave_channel();
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::SearchServer { source, query } => {
+                let acts = self.server.search(query, source, 0);
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::RequestServerSong(song) => {
+                self.ui.modal = ModalState::None;
+                let acts = self.server.request_song(song);
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::ConfirmServerFee => {
+                let acts = self.server.confirm_active_quote();
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::CancelServerFee => {
+                let acts = self.server.cancel_active_quote();
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::WithdrawServerEntry(entry_id) => {
+                let acts = self.server.withdraw_entry(entry_id);
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::VoteSkipServer => {
+                let acts = self.server.vote_skip();
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::RefreshServerAudio => {
+                let acts = self.server.refresh_current_audio();
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::ContributeServerAccount(source) => {
+                if let Some(cookie) = self.credentials.cookie(source) {
+                    let acts = self
+                        .server
+                        .contribute_account(source.as_str().to_owned(), cookie.to_owned());
+                    self.execute_channel_actions(host, acts);
+                }
+            }
+            UiAction::WithdrawServerAccount(source) => {
+                let acts = self.server.withdraw_account(source.as_str().to_owned());
+                self.execute_channel_actions(host, acts);
+            }
+            UiAction::SaveConfig => {
+                let _ = self.ui.config.save(&config_dir().join("config.json"));
             }
         }
     }
 
-}
+    fn start_personal_playback(&mut self, track: TrackItem) {
+        self.ui.modal = ModalState::None;
+        if let Some(pos) = self.ui.personal_queue.iter().position(|t| t.song == track.song) {
+            self.ui.personal_queue_index = pos;
+        } else {
+            self.ui.personal_queue.push(track.clone());
+            self.ui.personal_queue_index = self.ui.personal_queue.len() - 1;
+        }
+        self.play_personal_track(track);
+    }
 
-fn instance_directory_to_path(dir: &mod_api::InstanceDirectory) -> Option<PathBuf> {
-    match dir {
-        #[cfg(unix)]
-        mod_api::InstanceDirectory::Unix(bytes) => {
-            use std::os::unix::ffi::OsStringExt;
-            Some(PathBuf::from(std::ffi::OsString::from_vec(bytes.clone())))
+    fn play_personal_track(&mut self, track: TrackItem) {
+        self.ui.current_track_title = track.title.clone();
+        self.ui.current_track_artist = track.artist.clone();
+        self.ui.current_track_album = track.album.clone();
+        if let Some(url) = &track.cover_url {
+            self.worker.submit(WorkerTask::FetchCoverArt { url: url.clone() });
         }
-        #[cfg(windows)]
-        mod_api::InstanceDirectory::Windows(units) => {
-            use std::os::windows::ffi::OsStringExt;
-            Some(PathBuf::from(std::ffi::OsString::from_wide(units)))
+        let cookie = self.credentials.cookie(track.song.source).map(str::to_owned);
+        self.worker.submit(WorkerTask::ResolveAndDownloadPersonal {
+            track,
+            quality: self.ui.config.preferred_quality,
+            cookie,
+        });
+    }
+
+    fn apply_drag_position(&mut self, mx: f32, my: f32) {
+        match self.ui.active_drag {
+            DragTarget::SeekBar { rect } => {
+                let ratio = ((mx - rect[0]) / rect[2].max(1.0)).clamp(0.0, 1.0);
+                self.pending_actions.push(UiAction::SeekRatio(ratio));
+            }
+            DragTarget::VolumeBar { rect } => {
+                let ratio = ((mx - rect[0]) / rect[2].max(1.0)).clamp(0.0, 1.0);
+                self.pending_actions.push(UiAction::SetVolume(ratio * 2.0));
+            }
+            DragTarget::EqBand { band, rect } => {
+                let norm = (1.0 - ((my - rect[1]) / rect[3].max(1.0))).clamp(0.0, 1.0);
+                let db = norm * 24.0 - 12.0;
+                self.pending_actions.push(UiAction::SetEqBand { band, gain_db: db });
+            }
+            DragTarget::ScrollList => {
+                let dy = my - self.ui.last_pointer_pos[1];
+                self.ui.scroll_offset = (self.ui.scroll_offset - dy).clamp(0.0, self.ui.scroll_max);
+                self.ui.scroll_velocity = -dy * 0.85;
+            }
+            DragTarget::None => {}
         }
-        _ => None,
+        self.ui.last_pointer_pos = [mx, my];
+    }
+
+    fn drain_worker_events(&mut self, host: &mut dyn ClientHost) {
+        let now = now_ms();
+        for ev in self.worker.drain_events() {
+            match ev {
+                WorkerEvent::ServerAudioReady {
+                    song_key,
+                    audio,
+                    start_pos_ms,
+                    lyrics,
+                    is_prefetch,
+                    ..
+                } => {
+                    if let Ok(mut eng) = self.audio.lock() {
+                        eng.prefetch.insert(song_key.clone(), Arc::clone(&audio));
+                        if !is_prefetch {
+                            eng.load_track(song_key, audio, start_pos_ms, false);
+                        }
+                    }
+                    if !is_prefetch {
+                        if let Some(doc) = lyrics {
+                            self.ui.current_lyrics = doc;
+                        }
+                        if let Some(np) = &self.server.snapshot.now_playing {
+                            self.ui.current_track_title = np.track.title.clone();
+                            self.ui.current_track_artist = np.track.artist.clone();
+                            self.ui.current_track_album = np.track.album.clone();
+                            if let Some(url) = &np.track.cover_url {
+                                self.worker.submit(WorkerTask::FetchCoverArt { url: url.clone() });
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::PersonalAudioReady {
+                    track,
+                    audio,
+                    lyrics,
+                } => {
+                    if let Ok(mut eng) = self.audio.lock() {
+                        eng.load_track(track.song.key(), audio, 0, true);
+                        self.ui.current_tuning = eng.dsp.time_pitch.tuning;
+                    }
+                    self.ui.current_lyrics = lyrics;
+                    self.ui.current_track_title = track.title;
+                    self.ui.current_track_artist = track.artist;
+                    self.ui.current_track_album = track.album;
+                }
+                WorkerEvent::PersonalTracksLoaded { tracks } => {
+                    self.ui.personal_tracks = tracks;
+                    self.ui.reset_scroll();
+                }
+                WorkerEvent::PersonalPlaylistsLoaded { playlists } => {
+                    self.ui.personal_playlists = playlists;
+                    self.ui.reset_scroll();
+                }
+                WorkerEvent::QrLoginStarted {
+                    session,
+                    for_server,
+                } => {
+                    self.ui.qr_last_poll_ms = now;
+                    self.ui.qr_status_text = "请使用对应音乐 App 扫描上方二维码".to_owned();
+                    self.ui.modal = ModalState::QrLogin {
+                        session,
+                        for_server,
+                    };
+                }
+                WorkerEvent::QrLoginPolled {
+                    source,
+                    status,
+                    for_server,
+                } => match status {
+                    QrPollStatus::Waiting => {
+                        self.ui.qr_status_text = "等待扫码中...".to_owned();
+                    }
+                    QrPollStatus::Scanned => {
+                        self.ui.qr_status_text = "已扫码，请在手机端点击确认登录".to_owned();
+                    }
+                    QrPollStatus::Authorized {
+                        cookie,
+                        nickname,
+                        user_id,
+                        is_vip,
+                    } => {
+                        self.credentials.set(AccountProfile {
+                            source,
+                            user_id,
+                            nickname: nickname.clone(),
+                            avatar_url: None,
+                            is_vip,
+                            cookie: cookie.clone(),
+                            updated_at_ms: now as i64,
+                        });
+                        let _ = self.credentials.save(&config_dir().join("credentials.json"));
+                        self.ui.modal = ModalState::None;
+                        self.ui.push_toast(
+                            format!("已登录 {} ({nickname})", source.display_name()),
+                            false,
+                            now,
+                        );
+                        if for_server {
+                            let acts = self
+                                .server
+                                .contribute_account(source.as_str().to_owned(), cookie);
+                            self.execute_channel_actions(host, acts);
+                        }
+                    }
+                    QrPollStatus::Expired => {
+                        self.ui.modal = ModalState::None;
+                        self.ui.push_toast("二维码已过期，请重新打开登录", true, now);
+                    }
+                    QrPollStatus::Failed(msg) => {
+                        self.ui.qr_status_text = format!("登录失败: {msg}");
+                        self.ui.push_toast(format!("登录失败: {msg}"), true, now);
+                    }
+                },
+                WorkerEvent::CoverArtReady {
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    if self.ui.config.dynamic_cover_accent {
+                        let accent = extract_accent_from_rgba(&rgba);
+                        self.ui.palette = ThemePalette::with_accent(accent);
+                    }
+                    if let Ok(tex_id) = Identifier::from_parts(MOD_ID, "current_cover") {
+                        let res = if self.cover_texture_ready {
+                            host.update_dynamic_texture(&tex_id, width, height, &rgba)
+                        } else {
+                            host.create_dynamic_texture(&tex_id, width, height, &rgba)
+                        };
+                        if res.is_ok() {
+                            self.cover_texture_ready = true;
+                            self.ui.current_track_cover_sprite = Some(COVER_TEXTURE_ID.to_owned());
+                        }
+                    }
+                }
+                WorkerEvent::Error(msg) => {
+                    self.ui.push_toast(msg, true, now);
+                }
+            }
+        }
     }
 }
+
+static RUNTIME: OnceLock<Mutex<ModRuntime>> = OnceLock::new();
+
+fn runtime() -> &'static Mutex<ModRuntime> {
+    RUNTIME.get_or_init(|| Mutex::new(ModRuntime::new()))
+}
+
+#[derive(Default)]
+pub struct MineKuMusicMod;
 
 #[mod_api::horizon_mod]
-impl Hooks for MineKumusicMod {
-    fn register(&self, r: &mut dyn Registrar, cx: &RegistrationContext) {
-        r.register_key_mapping(
-            KeyRegistration::new(KEY_OPEN_ID, KEY_OPEN_DEFAULT)
-                .label("key.minekumusic.open")
-                .category("key.minekumusic.category"),
-        );
-        network::register_payload_channels(r);
+impl Hooks for MineKuMusicMod {
+    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
+        r.add_raw_payload(PayloadId(CHANNEL.to_owned()), None);
 
-        if let Ok(dir) = cx.instance_dir() {
-            if let Some(path) = instance_directory_to_path(dir) {
-                self.core.ensure_store_from_instance(path);
-            }
+        r.register_key_mapping(
+            KeyRegistration::new(KEY_OPEN_PLAYER, "key.keyboard.m")
+                .label("打开 MineKUmusic 音乐播放器")
+                .category("MineKUmusic"),
+        );
+
+    }
+
+    fn register_gui_layers(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut RegisterGuiLayersEvent<'_>,
+    ) {
+        event.layers.push(GuiLayer {
+            id: HUD_LAYER_ID.to_owned(),
+            placement: GuiLayerPlacement::AboveAll,
+        });
+    }
+
+    fn client_setup(&self, host: &mut dyn ClientHost, _event: &mut ClientSetupEvent) {
+        if let Ok(mut rt) = runtime().lock() {
+            rt.start_audio_feeder(host);
         }
     }
 
-    fn register_client_commands(&self, _host: &mut dyn ClientHost, event: &mut RegisterClientCommandsEvent<'_>) {
-        event.commands.extend(commands::client_command_specs());
+    fn client_player_logging_in(
+        &self,
+        host: &mut dyn ClientHost,
+        _event: &mut ClientPlayerLoggingInEvent,
+    ) {
+        if let Ok(mut rt) = runtime().lock() {
+            rt.assembler.clear();
+            let acts = rt.server.on_server_login(now_ms());
+            rt.execute_channel_actions(host, acts);
+        }
     }
 
-    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
-        match commands::parse_line(event.command) {
-            Some(Ok(cmd)) => {
-                let lines = self.execute_client_command(cmd, host);
-                for l in lines {
-                    let _ = host.chat_line(commands::line_text(&l));
+    fn client_player_logging_out(
+        &self,
+        host: &mut dyn ClientHost,
+        _event: &mut ClientPlayerLoggingOutEvent,
+    ) {
+        if let Ok(mut rt) = runtime().lock() {
+            rt.assembler.clear();
+            let acts = rt.server.on_server_logout();
+            rt.execute_channel_actions(host, acts);
+        }
+    }
+
+    fn client_packet(&self, host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
+        let Some(payload) = &event.packet.custom_payload else {
+            return;
+        };
+        if payload.channel != CHANNEL {
+            return;
+        }
+        if let Ok(mut rt) = runtime().lock() {
+            let ns = now_nanos();
+            let ms = now_ms();
+            if let Ok(Some(msg_bytes)) = rt.assembler.accept(&payload.data, ns as u64) {
+                if let Ok(env) = decode_envelope(&msg_bytes) {
+                    if let Ok(s2c) = env.into_s2c() {
+                        let local_pos = rt.audio.lock().ok().map(|e| e.position_ms());
+                        let acts = rt.server.handle_s2c(s2c, ms, ns, local_pos);
+                        rt.execute_channel_actions(host, acts);
+                    }
                 }
-                Flow::Cancel
             }
-            Some(Err(err)) => {
-                let _ = host.chat_line(commands::line_text(&err));
-                Flow::Cancel
-            }
-            None => Flow::Continue,
         }
     }
 
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
-        self.handle_tick(host);
-    }
+        if let Ok(mut rt) = runtime().lock() {
+            if rt.pending_open_screen {
+                rt.pending_open_screen = false;
+                let _ = host.mod_screen_open(MOD_ID);
+            }
+            if rt.pending_close_screen {
+                rt.pending_close_screen = false;
+                host.mod_screen_close(MOD_ID);
+            }
 
-    fn client_packet(&self, _host: &mut dyn ClientHost, event: &mut ClientPacketEvent<'_>) {
-        if let Some(payload) = event.packet.custom_payload.as_ref() {
-            if network::InboundBuffer::is_tracked_channel(payload.channel.as_str()) {
-                let bytes = payload.data.clone();
-                let channel = payload.channel.as_str();
-                self.core.lock_main().inbound.push(channel, bytes);
+            let queued: Vec<UiAction> = rt.pending_actions.drain(..).collect();
+            for act in queued {
+                rt.execute_ui_action(host, act);
+            }
+
+            rt.drain_worker_events(host);
+
+            // Sync playback telemetry, 16-band spectrum, and personal track auto-advance
+            let (pos_ms, dur_ms, playing, spectrum, ended) = rt
+                .audio
+                .lock()
+                .map(|mut e| {
+                    (
+                        e.position_ms(),
+                        e.duration_ms(),
+                        e.is_actively_playing(),
+                        e.spectrum_bars(),
+                        e.take_ended_flag(),
+                    )
+                })
+                .unwrap_or((0, 0, false, [0.0; 16], false));
+            rt.ui.position_ms = pos_ms;
+            rt.ui.duration_ms = dur_ms;
+            rt.ui.is_playing = playing;
+            rt.ui.spectrum_bars = spectrum;
+
+            if ended && !rt.server.joined {
+                rt.advance_personal_queue();
+            }
+
+            let ms = now_ms();
+            rt.ui.tick_toast(ms);
+            rt.ui.tick_scroll();
+            let lyric_title = rt.ui.current_track_title.clone();
+            let lyric_lines = rt.ui.current_lyrics.clone();
+            rt.ui.lyric_anim.tick(
+                ms,
+                &lyric_title,
+                &lyric_lines,
+                pos_ms,
+                playing,
+                &spectrum,
+            );
+
+            // Automatic 2-second QR login polling while QR modal is open
+            if let ModalState::QrLogin { session, for_server } = &rt.ui.modal {
+                if ms.saturating_sub(rt.ui.qr_last_poll_ms) >= QR_POLL_INTERVAL_MS {
+                    let s = session.clone();
+                    let fs = *for_server;
+                    rt.ui.qr_last_poll_ms = ms;
+                    rt.worker.submit(WorkerTask::PollQrLogin {
+                        session: s,
+                        for_server: fs,
+                    });
+                }
+            }
+
+            let acts = rt.server.tick(ms, now_nanos(), Some(pos_ms));
+            if !acts.is_empty() {
+                rt.execute_channel_actions(host, acts);
             }
         }
     }
 
-    fn client_level_load(&self, _host: &mut dyn ClientHost, _event: &mut mod_api::ClientLevelLoadEvent<'_>) {
-        self.core.in_world.store(true, Ordering::Release);
-    }
-
-    fn client_level_unload(&self, _host: &mut dyn ClientHost, _event: &mut mod_api::ClientLevelUnloadEvent<'_>) {
-        self.core.in_world.store(false, Ordering::Release);
-        let mut guard = self.core.lock_main();
-        guard.room_sampler.clear();
-        guard.server_music.disconnected(&self.core.player);
-        guard.server_connection_present = false;
-    }
-
-    fn client_disconnecting(&self, _host: &dyn ClientHost, _event: &mut ClientDisconnectingEvent) {
-        let mut guard = self.core.lock_main();
-        guard.server_music.disconnected(&self.core.player);
-        guard.server_connection_present = false;
-    }
-
-    fn client_stopping(&self, _host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
-        if !self.core.shutdown_started.swap(true, Ordering::AcqRel) {
-            {
-                let mut guard = self.core.lock_main();
-                guard.server_music.disconnected(&self.core.player);
-                self.core.player.stop();
-                guard.sources_service.shutdown();
-                guard.config.flush_on_exit();
-                let _ = SoundTuning::global().save_now();
+    fn key_mapping_pre(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut KeyMappingPreEvent<'_>,
+    ) -> Flow {
+        if event.pressed
+            && (event.mapping == KEY_OPEN_PLAYER
+                || event.mapping == format!("{MOD_ID}:{KEY_OPEN_PLAYER}"))
+        {
+            if host.mod_screen() == Some(MOD_ID) {
+                host.mod_screen_close(MOD_ID);
+            } else {
+                let _ = host.mod_screen_open(MOD_ID);
             }
-            self.core.player.shutdown();
-            self.core.pool.shutdown();
+            return Flow::Cancel;
         }
+        Flow::Continue
     }
 
-    fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
-        self.handle_input_key(host, event);
+    fn client_chat(
+        &self,
+        host: &mut dyn ClientHost,
+        event: &mut mod_api::ClientChatEvent<'_>,
+    ) -> Flow {
+        let text = event.message.trim();
+        if text.eq_ignore_ascii_case("music")
+            || text.eq_ignore_ascii_case("/music")
+            || text.eq_ignore_ascii_case("/minekumusic")
+            || text == "音乐"
+        {
+            if host.mod_screen() == Some(MOD_ID) {
+                host.mod_screen_close(MOD_ID);
+            } else {
+                let _ = host.mod_screen_open(MOD_ID);
+            }
+            return Flow::Cancel;
+        }
+        Flow::Continue
     }
 
     fn music(&self, _host: &dyn ClientHost, event: &mut MusicEvent<'_>) {
-        if self.core.playback_active.load(Ordering::Acquire) {
-            event.volume = 0.0;
-        }
-    }
-
-    fn gui_render_post(&self, host: &dyn ClientHost, event: &mut mod_api::GuiRenderPostEvent<'_>) {
-        if event.gui_hidden || !self.core.in_world.load(Ordering::Acquire) {
-            return;
-        }
-        if host.current_screen().is_some() || host.mod_screen().is_some() {
-            return;
-        }
-        let now_ms = network::protocol::monotonic_ms();
-        let snap = self.core.player.snapshot();
-        let pos_ms = self.core.player.position_ms();
-        let dur_ms = self.core.player.duration_ms();
-        let playing = snap.state == audio::PlayState::Playing;
-        let spectrum = if playing { self.core.player.spectrum_at(pos_ms) } else { None };
-
-        let mut guard = self.core.lock_main();
-        let MainState { ui, hud, config, modules, sources_service, .. } = &mut *guard;
-        let lyrics = snap.current.as_ref().and_then(|t| sources_service.cached_lyrics(t)).and_then(|r| r.as_ref().ok().and_then(|o| o.as_ref()));
-        let lang = ui.lang_override.unwrap_or(ui.lang);
-        overlay::render_hud(
-            hud,
-            &mut *event.batch,
-            config.tree(),
-            modules,
-            &mut ui.covers,
-            &self.core.pool,
-            snap.current.as_ref(),
-            playing,
-            pos_ms,
-            dur_ms,
-            spectrum,
-            lyrics,
-            lang,
-            now_ms,
-        );
-    }
-
-    fn render_level_stage(&self, host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
-        if event.stage != RenderLevelStage::AfterLevel || !self.core.in_world.load(Ordering::Acquire) {
-            return;
-        }
-        let guard = self.core.lock_main();
-        let snap = self.core.player.snapshot();
-        let pos_ms = self.core.player.position_ms();
-        let playing = snap.state == audio::PlayState::Playing;
-        let lyrics = snap.current.as_ref().and_then(|t| guard.sources_service.cached_lyrics(t)).and_then(|r| r.as_ref().ok().and_then(|o| o.as_ref()));
-        overlay::render_world_lyrics(
-            host,
-            &mut *event.draw,
-            guard.config.tree(),
-            &guard.modules,
-            snap.current.as_ref(),
-            playing,
-            pos_ms,
-            lyrics,
-            (guard.ui.accent.color, guard.ui.accent.second),
-            event.view.game_time,
-        );
-        overlay::render_acoustic_rays(guard.config.tree(), &guard.room_sampler.debug_rays, &mut *event.draw);
-    }
-
-    fn living_model_posed(&self, _context: &dyn LoopContext, event: &mut LivingModelPosedEvent<'_>) {
-        if !event.layer.ends_with("#main") {
-            return;
-        }
-        if let Some(living) = event.entity.living.as_ref() {
-            if living.death_time > 0.0 {
-                return;
+        if let Ok(rt) = runtime().lock() {
+            if rt.ui.config.suppress_vanilla_bgm {
+                let playing = rt
+                    .audio
+                    .lock()
+                    .map(|e| e.is_actively_playing())
+                    .unwrap_or(false);
+                if playing {
+                    *event.music = None;
+                    event.volume = 0.0;
+                }
             }
-        } else {
+        }
+    }
+
+    fn gui_layer_draw(&self, host: &dyn ClientHost, event: &mut GuiLayerDrawEvent<'_>) {
+        if event.layer != HUD_LAYER_ID || host.mod_screen() == Some(MOD_ID) {
             return;
         }
-        let playing = self.core.player.snapshot().state == audio::PlayState::Playing;
-        let pos_ms = self.core.player.position_ms();
-        let beats: Vec<(f64, f32)> = self.core.player.beat_snapshot().into_iter().map(|b| (b.time_ms as f64, b.strength)).collect();
-        let mut d = self.core.dance.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(pose) = d.compute(network::protocol::monotonic_ms(), playing, pos_ms, Some("world"), &beats) {
-            dance::apply_to_model(event.model, pose);
+        if let Ok(rt) = runtime().lock() {
+            let mut canvas = HorizonCanvas { draw: event.draw };
+            render_hud(&mut canvas, &rt.ui, &rt.server);
         }
     }
 
     fn screen_render_post(&self, host: &dyn ClientHost, event: &mut ScreenRenderPostEvent<'_>) {
-        if !self.is_our_screen(host) {
+        if let Ok(mut rt) = runtime().lock() {
+            if host.mod_screen() == Some(MOD_ID) {
+                let ms = now_ms();
+                let ModRuntime { ui, server, .. } = &mut *rt;
+                let hits = {
+                    let mut canvas = HorizonCanvas { draw: event.draw };
+                    render_screen(&mut canvas, ui, server, ms)
+                };
+                rt.last_hits = hits;
+            } else if event.screen.id == "title" {
+                let mut canvas = HorizonCanvas { draw: event.draw };
+                render_main_menu_widget(&mut canvas, &rt.ui);
+            }
+        }
+    }
+
+    fn screen_mouse_button_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseButtonPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        let [mx, my] = event.screen.mouse;
+        if let Ok(mut rt) = runtime().lock() {
+            rt.ui.search_focused = false;
+            rt.ui.pointer_down_at_ms = Some(now_ms());
+            rt.ui.pointer_down_pos = [mx, my];
+            rt.ui.last_pointer_pos = [mx, my];
+            rt.ui.active_drag = DragTarget::None;
+
+            let hit = rt.last_hits.iter().rev().find(|h| h.contains(mx, my)).cloned();
+            if let Some(zone) = hit {
+                match zone.action {
+                    HitAction::SeekBar { rect } => {
+                        rt.ui.active_drag = DragTarget::SeekBar { rect };
+                        rt.apply_drag_position(mx, my);
+                    }
+                    HitAction::VolumeBar { rect } => {
+                        rt.ui.active_drag = DragTarget::VolumeBar { rect };
+                        rt.apply_drag_position(mx, my);
+                    }
+                    HitAction::EqBandSlider { band, rect } => {
+                        rt.ui.active_drag = DragTarget::EqBand { band, rect };
+                        rt.apply_drag_position(mx, my);
+                    }
+                    HitAction::AdjustSpeed(delta) => {
+                        let mut t = rt.ui.current_tuning;
+                        t.speed = (t.speed + delta).clamp(0.5, 2.0);
+                        rt.pending_actions.push(UiAction::SetTuning(t));
+                    }
+                    HitAction::AdjustPitch(delta) => {
+                        let mut t = rt.ui.current_tuning;
+                        t.pitch_semitones = (t.pitch_semitones + delta).clamp(-12, 12);
+                        rt.pending_actions.push(UiAction::SetTuning(t));
+                    }
+                    HitAction::ResetTuning => {
+                        rt.pending_actions.push(UiAction::SetTuning(PerSongTuning::default()));
+                    }
+                    HitAction::SwitchMainTab(t) => {
+                        rt.ui.main_tab = t;
+                        rt.ui.reset_scroll();
+                    }
+                    HitAction::SwitchSource(s) => {
+                        rt.ui.active_source = s;
+                        rt.ui.config.preferred_source = s;
+                    }
+                    HitAction::SwitchPersonalView(v) => {
+                        rt.ui.personal_view = v;
+                        rt.ui.reset_scroll();
+                        match v {
+                            PersonalView::Playlists => {
+                                rt.pending_actions.push(UiAction::LoadPersonalPlaylists);
+                            }
+                            PersonalView::DailyRecommend => {
+                                rt.pending_actions.push(UiAction::LoadDailyRecommend);
+                            }
+                            PersonalView::PersonalFm => {
+                                rt.pending_actions.push(UiAction::LoadPersonalFm);
+                            }
+                            PersonalView::CloudDisk => {
+                                rt.pending_actions.push(UiAction::LoadCloudDisk);
+                            }
+                            _ => {}
+                        }
+                    }
+                    HitAction::SwitchServerTab(t) => {
+                        rt.ui.server_tab = t;
+                        rt.ui.reset_scroll();
+                    }
+                    HitAction::SwitchSettingsCategory(c) => {
+                        rt.ui.settings_category = c;
+                        rt.ui.reset_scroll();
+                    }
+                    HitAction::FocusSearch => rt.ui.search_focused = true,
+                    HitAction::TriggerSearch => {
+                        let q = rt.ui.search_input.trim().to_owned();
+                        if !q.is_empty() {
+                            if rt.ui.main_tab == MainTab::Server {
+                                let src = rt.ui.active_source.as_str().to_owned();
+                                rt.pending_actions.push(UiAction::SearchServer {
+                                    source: src,
+                                    query: q,
+                                });
+                            } else {
+                                let src = rt.ui.active_source;
+                                rt.ui.personal_view = PersonalView::Search;
+                                rt.pending_actions.push(UiAction::SearchPersonal {
+                                    source: src,
+                                    query: q,
+                                });
+                            }
+                        }
+                    }
+                    HitAction::TogglePopup(p) => {
+                        rt.ui.popup = if rt.ui.popup == p {
+                            PlayerPopup::None
+                        } else {
+                            p
+                        };
+                    }
+                    HitAction::OpenTrackMenu(idx) => {
+                        if let Some(track) = rt.ui.personal_tracks.get(idx).cloned() {
+                            rt.ui.modal = ModalState::TrackContextMenu { track };
+                        }
+                    }
+                    HitAction::Dispatch(act) => rt.pending_actions.push(act),
+                    HitAction::ToggleConfigFlag(flag) => {
+                        match flag {
+                            "dynamic_cover_accent" => {
+                                rt.ui.config.dynamic_cover_accent = !rt.ui.config.dynamic_cover_accent;
+                            }
+                            "suppress_vanilla_bgm" => {
+                                rt.ui.config.suppress_vanilla_bgm = !rt.ui.config.suppress_vanilla_bgm;
+                            }
+                            "loudness_normalization" => {
+                                rt.ui.config.loudness_normalization = !rt.ui.config.loudness_normalization;
+                                if let Ok(mut eng) = rt.audio.lock() {
+                                    eng.dsp.normalizer.enabled = rt.ui.config.loudness_normalization;
+                                }
+                            }
+                            "song_card" => {
+                                rt.ui.config.hud.song_card_enabled = !rt.ui.config.hud.song_card_enabled;
+                            }
+                            "dynamic_island" => {
+                                rt.ui.config.hud.dynamic_island_enabled = !rt.ui.config.hud.dynamic_island_enabled;
+                            }
+                            "main_menu_widget" => {
+                                rt.ui.config.hud.main_menu_widget_enabled = !rt.ui.config.hud.main_menu_widget_enabled;
+                            }
+                            "side_cockpit" => {
+                                rt.ui.config.hud.side_cockpit_enabled = !rt.ui.config.hud.side_cockpit_enabled;
+                            }
+                            "side_cockpit_right" => {
+                                rt.ui.config.hud.side_cockpit_right = !rt.ui.config.hud.side_cockpit_right;
+                            }
+                            "text_flash" => {
+                                rt.ui.config.hud.text_flash_enabled = !rt.ui.config.hud.text_flash_enabled;
+                            }
+                            "word_pop" => {
+                                rt.ui.config.hud.word_pop_enabled = !rt.ui.config.hud.word_pop_enabled;
+                            }
+                            "lyric_glow" => {
+                                rt.ui.config.hud.lyric_glow_enabled = !rt.ui.config.hud.lyric_glow_enabled;
+                            }
+                            "lyric_wiggle" => {
+                                rt.ui.config.hud.lyric_wiggle_enabled = !rt.ui.config.hud.lyric_wiggle_enabled;
+                            }
+                            "cockpit_lyrics" => {
+                                rt.ui.config.hud.cockpit_lyrics_enabled = !rt.ui.config.hud.cockpit_lyrics_enabled;
+                            }
+                            "world_3d_lyrics" => {
+                                rt.ui.config.hud.world_3d_lyrics_enabled = !rt.ui.config.hud.world_3d_lyrics_enabled;
+                            }
+                            "lyric_translation" => {
+                                rt.ui.config.hud.show_lyric_translation = !rt.ui.config.hud.show_lyric_translation;
+                            }
+                            "mobile_touch_mode" => {
+                                rt.ui.config.mobile_touch_mode = !rt.ui.config.mobile_touch_mode;
+                            }
+                            "auto_join_server" => {
+                                rt.ui.config.auto_join_server_channel = !rt.ui.config.auto_join_server_channel;
+                            }
+                            _ => {}
+                        }
+                        rt.pending_actions.push(UiAction::SaveConfig);
+                    }
+                    HitAction::AdjustFontScale(delta) => {
+                        rt.ui.config.font_scale = (rt.ui.config.font_scale + delta).clamp(0.80, 1.20);
+                        rt.pending_actions.push(UiAction::SaveConfig);
+                    }
+                    HitAction::CycleCockpitColorMode => {
+                        rt.ui.config.hud.cockpit_color_mode = rt.ui.config.hud.cockpit_color_mode.next();
+                        rt.pending_actions.push(UiAction::SaveConfig);
+                    }
+                    HitAction::CloseModal => rt.ui.modal = ModalState::None,
+                }
+            } else {
+                // Start touch/mouse kinetic list drag when pressing empty scrollable content
+                rt.ui.active_drag = DragTarget::ScrollList;
+                rt.ui.scroll_velocity = 0.0;
+            }
+        }
+        Flow::Cancel
+    }
+
+    fn screen_mouse_dragged_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseDraggedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        let [mx, my] = event.screen.mouse;
+        if let Ok(mut rt) = runtime().lock() {
+            rt.ui.pointer_dragging = true;
+            rt.apply_drag_position(mx, my);
+        }
+        Flow::Cancel
+    }
+
+    fn screen_mouse_button_released_pre(
+        &self,
+        host: &dyn ClientHost,
+        _event: &mut ScreenMouseButtonReleasedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        if let Ok(mut rt) = runtime().lock() {
+            if matches!(rt.ui.active_drag, DragTarget::EqBand { .. } | DragTarget::VolumeBar { .. }) {
+                rt.pending_actions.push(UiAction::SaveConfig);
+            }
+            rt.ui.active_drag = DragTarget::None;
+            rt.ui.pointer_dragging = false;
+            rt.ui.pointer_down_at_ms = None;
+        }
+        Flow::Cancel
+    }
+
+    fn screen_mouse_scrolled_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenMouseScrolledPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        if let Ok(mut rt) = runtime().lock() {
+            rt.ui.scroll_velocity -= (event.scroll[1] as f32) * 14.0;
+        }
+        Flow::Cancel
+    }
+
+    fn screen_key_pressed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenKeyPressedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        if let Ok(mut rt) = runtime().lock() {
+            if let Some(act) = rt.ui.handle_key_input(event.key) {
+                rt.pending_actions.push(act);
+            }
+        }
+        Flow::Cancel
+    }
+
+    fn screen_char_typed_pre(
+        &self,
+        host: &dyn ClientHost,
+        event: &mut ScreenCharTypedPreEvent<'_>,
+    ) -> Flow {
+        if host.mod_screen() != Some(MOD_ID) {
+            return Flow::Continue;
+        }
+        if let Ok(mut rt) = runtime().lock() {
+            rt.ui.handle_char_input(event.c);
+        }
+        Flow::Cancel
+    }
+
+    fn screen_closing(&self, host: &dyn ClientHost, _event: &mut ScreenClosingEvent<'_>) {
+        if host.mod_screen() == Some(MOD_ID) {
+            if let Ok(mut rt) = runtime().lock() {
+                rt.ui.search_focused = false;
+                rt.ui.popup = PlayerPopup::None;
+                rt.ui.active_drag = DragTarget::None;
+            }
+        }
+    }
+
+    fn render_level_stage(&self, _host: &dyn ClientHost, event: &mut RenderLevelStageEvent<'_>) {
+        if event.stage != RenderLevelStage::AfterLevel {
             return;
         }
-        let now_ms = network::protocol::monotonic_ms();
-        let mut guard = self.core.lock_main();
-        let pool = &self.core.pool;
-        let mouse = event.screen.mouse;
-        let MainState { ui, config, modules, sources_service, server_music, .. } = &mut *guard;
-        ui.render_screen(
-            &mut *event.draw,
-            mouse,
-            now_ms,
-            config.tree(),
-            modules,
-            sources_service,
-            server_music,
-            &self.core.player,
-            pool,
-            String::new(),
-        );
-    }
-
-    fn screen_mouse_button_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonPressedPreEvent<'_>) -> Flow {
-        if !self.is_our_screen(host) {
-            return Flow::Continue;
-        }
-        let mut guard = self.core.lock_main();
-        let now_ms = network::protocol::monotonic_ms();
-        let MainState { ui, config, server_music, sources_service, modules, tick, .. } = &mut *guard;
-        let mut deps = ui::context::UiDeps { config, server: server_music, sources: sources_service, modules, tick: *tick, player: &self.core.player, pool: &self.core.pool, inbox_tx: &self.core.inbox_tx, now_ms };
-        ui.mouse_pressed(host, event.button, event.screen.mouse, &mut deps);
-        Flow::Cancel
-    }
-
-    fn screen_mouse_button_released_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseButtonReleasedPreEvent<'_>) -> Flow {
-        if !self.is_our_screen(host) {
-            return Flow::Continue;
-        }
-        let mut guard = self.core.lock_main();
-        let now_ms = network::protocol::monotonic_ms();
-        let MainState { ui, config, server_music, sources_service, modules, tick, .. } = &mut *guard;
-        let mut deps = ui::context::UiDeps { config, server: server_music, sources: sources_service, modules, tick: *tick, player: &self.core.player, pool: &self.core.pool, inbox_tx: &self.core.inbox_tx, now_ms };
-        ui.mouse_released(event.button, &mut deps);
-        Flow::Cancel
-    }
-
-    fn screen_mouse_dragged_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseDraggedPreEvent<'_>) -> Flow {
-        if !self.is_our_screen(host) {
-            return Flow::Continue;
-        }
-        let mut guard = self.core.lock_main();
-        let now_ms = network::protocol::monotonic_ms();
-        let MainState { ui, config, server_music, sources_service, modules, tick, .. } = &mut *guard;
-        let mut deps = ui::context::UiDeps { config, server: server_music, sources: sources_service, modules, tick: *tick, player: &self.core.player, pool: &self.core.pool, inbox_tx: &self.core.inbox_tx, now_ms };
-        ui.mouse_dragged(event.screen.mouse, &mut deps);
-        Flow::Cancel
-    }
-
-    fn screen_mouse_scrolled_pre(&self, host: &dyn ClientHost, event: &mut ScreenMouseScrolledPreEvent<'_>) -> Flow {
-        if !self.is_our_screen(host) {
-            return Flow::Continue;
-        }
-        let mut guard = self.core.lock_main();
-        let now_ms = network::protocol::monotonic_ms();
-        let MainState { ui, config, server_music, sources_service, modules, tick, .. } = &mut *guard;
-        let mut deps = ui::context::UiDeps { config, server: server_music, sources: sources_service, modules, tick: *tick, player: &self.core.player, pool: &self.core.pool, inbox_tx: &self.core.inbox_tx, now_ms };
-        ui.mouse_scrolled(event.scroll[1] as f32, event.screen.mouse, &mut deps);
-        Flow::Cancel
-    }
-
-    fn screen_key_pressed_pre(&self, host: &dyn ClientHost, event: &mut ScreenKeyPressedPreEvent<'_>) -> Flow {
-        if !self.is_our_screen(host) {
-            return Flow::Continue;
-        }
-        let mut guard = self.core.lock_main();
-        let now_ms = network::protocol::monotonic_ms();
-        let MainState { ui, config, server_music, sources_service, modules, tick, .. } = &mut *guard;
-        let mut deps = ui::context::UiDeps { config, server: server_music, sources: sources_service, modules, tick: *tick, player: &self.core.player, pool: &self.core.pool, inbox_tx: &self.core.inbox_tx, now_ms };
-        let handled = ui.key_pressed(host, event.key, raw_key_code_from_name(event.key), event.modifiers, event.repeat, &mut deps);
-        if handled { Flow::Cancel } else { Flow::Continue }
-    }
-
-    fn screen_char_typed_pre(&self, host: &dyn ClientHost, event: &mut ScreenCharTypedPreEvent<'_>) -> Flow {
-        if !self.is_our_screen(host) {
-            return Flow::Continue;
-        }
-        let mut guard = self.core.lock_main();
-        if guard.ui.char_typed(event.c) {
-            Flow::Cancel
-        } else {
-            Flow::Continue
-        }
-    }
-}
-
-fn raw_key_code_from_name(name: &str) -> u32 {
-    // Map common LWJGL3 key names back to GLFW key codes for keys::from_glfw
-    if let Some(rest) = name.strip_prefix("key.keyboard.") {
-        if rest.len() == 1 {
-            let c = rest.chars().next().unwrap_or('a').to_ascii_uppercase();
-            if c.is_ascii_alphabetic() {
-                return c as u32;
-            }
-            if c.is_ascii_digit() {
-                return c as u32;
+        if let Ok(rt) = runtime().lock() {
+            let lines = compute_world_lyrics(&rt.ui, event.view.camera, 0.0);
+            for line in lines {
+                let mut wt = WorldText::new(line.position, line.text, line.color, WorldDepth::Tested);
+                wt.scale = line.scale;
+                wt.background = true;
+                let _ = event.draw.text(&wt);
             }
         }
-        return match rest {
-            "space" => 32, "enter" => 257, "escape" => 256, "backspace" => 259,
-            "left" => 263, "right" => 262, "up" => 265, "down" => 264,
-            "left_control" | "right_control" => 341,
-            _ => 0,
-        };
     }
-    0
+
+    fn client_stopping(&self, _host: &mut dyn ClientHost, _event: &mut ClientStoppingEvent) {
+        if let Ok(mut rt) = runtime().lock() {
+            let _ = rt.ui.config.save(&config_dir().join("config.json"));
+            let _ = rt.credentials.save(&config_dir().join("credentials.json"));
+            rt.stop_audio_feeder();
+        }
+    }
 }
