@@ -14,8 +14,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
@@ -50,26 +48,20 @@ fn valid_route_suffix(s: &str) -> bool {
     !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
+type PlatformTlsStream = native_tls::TlsStream<TcpStream>;
+
 struct TlsWs {
-    stream: StreamOwned<ClientConnection, TcpStream>,
+    stream: PlatformTlsStream,
     closed: bool,
     fragment: Option<Vec<u8>>,
 }
 
 impl TlsWs {
-    fn open(path: &str) -> Result<Self> {
-        #[allow(deprecated)] // ring 后端与游戏 ureq(tls) 已启用的一致，不引入 aws-lc-rs
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|_| channel_err("QQ Music TLS configuration failed"))?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config
-            .alpn_protocols
-            .clear();
+    fn raw_tcp(stream: &PlatformTlsStream) -> &TcpStream {
+        stream.get_ref()
+    }
 
+    fn open(path: &str) -> Result<Self> {
         let addr = (HOST, 443u16)
             .to_socket_addrs()
             .map_err(|_| channel_err("QR channel DNS resolution failed"))?
@@ -81,13 +73,11 @@ impl TlsWs {
         tcp.set_read_timeout(Some(Duration::from_millis(8000))).ok();
         tcp.set_write_timeout(Some(Duration::from_millis(8000))).ok();
 
-        let server_name = ServerName::try_from(HOST.to_owned()).map_err(|_| channel_err("Invalid TLS server name"))?;
-        let conn = ClientConnection::new(Arc::new(config), server_name)
-            .map_err(|_| channel_err("QQ Music TLS initialization failed"))?;
-        let mut tls = StreamOwned::new(conn, tcp);
-        while tls.conn.is_handshaking() {
-            tls.conn.complete_io(&mut tls.sock).map_err(|_| channel_err("QQ Music TLS handshake failed"))?;
-        }
+        let connector = native_tls::TlsConnector::new()
+            .map_err(|_| channel_err("QQ Music TLS configuration failed"))?;
+        let mut tls: PlatformTlsStream = connector
+            .connect(HOST, tcp)
+            .map_err(|_| channel_err("QQ Music TLS handshake failed"))?;
 
         let mut key_raw = [0u8; 16];
         key_raw.copy_from_slice(&random_bytes(16)[..16]);
@@ -132,13 +122,13 @@ impl TlsWs {
         {
             return Err(channel_err("Invalid WebSocket handshake"));
         }
-        tls.sock.set_read_timeout(Some(Duration::from_millis(1000))).ok();
+        Self::raw_tcp(&tls).set_read_timeout(Some(Duration::from_millis(1000))).ok();
         Ok(Self { stream: tls, closed: false, fragment: None })
     }
 
     fn close(&mut self) {
         self.closed = true;
-        self.stream.sock.shutdown(std::net::Shutdown::Both).ok();
+        Self::raw_tcp(&self.stream).shutdown(std::net::Shutdown::Both).ok();
     }
 
     fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
@@ -186,7 +176,7 @@ impl TlsWs {
             return Ok(None);
         }
         // 首字节短超时（1000ms），与上游一致：超时返回 None 让外层检查 keepalive/deadline
-        self.stream.sock.set_read_timeout(Some(Duration::from_millis(1000))).ok();
+        Self::raw_tcp(&self.stream).set_read_timeout(Some(Duration::from_millis(1000))).ok();
         let mut first_buf = [0u8; 1];
         loop {
             match self.stream.read(&mut first_buf) {
@@ -197,7 +187,7 @@ impl TlsWs {
             }
         }
         let first = first_buf[0];
-        self.stream.sock.set_read_timeout(Some(Duration::from_millis(8000))).ok();
+        Self::raw_tcp(&self.stream).set_read_timeout(Some(Duration::from_millis(8000))).ok();
         let result = (|| -> Result<Option<Vec<u8>>> {
             let mut second_buf = [0u8; 1];
             self.read_exact_into(&mut second_buf)?;
@@ -263,7 +253,7 @@ impl TlsWs {
                 _ => Err(channel_err("Unexpected WebSocket frame opcode")),
             }
         })();
-        self.stream.sock.set_read_timeout(Some(Duration::from_millis(1000))).ok();
+        Self::raw_tcp(&self.stream).set_read_timeout(Some(Duration::from_millis(1000))).ok();
         result
     }
 }

@@ -32,7 +32,7 @@ pub struct UreqServerHttp {
 
 impl Default for UreqServerHttp {
     fn default() -> Self {
-        let agent = ureq::AgentBuilder::new()
+        let agent = crate::sources::http::with_platform_tls(ureq::AgentBuilder::new())
             .redirects(0)
             .timeout_connect(Duration::from_secs(8))
             .timeout_read(Duration::from_secs(15))

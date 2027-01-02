@@ -113,7 +113,7 @@ fn safe_asset_url(url: &str) -> bool {
 /// Notify-only check for a newer `.hmod` release of this Rust port on GitHub.
 /// Returns `Ok(Some(info))` when a newer version exists, `Ok(None)` when up to date or check unavailable.
 pub fn fetch_newer_release(current_version: &str, timeout_secs: u64) -> Result<Option<ReleaseInfo>, String> {
-    let agent: ureq::Agent = ureq::AgentBuilder::new()
+    let agent: ureq::Agent = crate::sources::http::with_platform_tls(ureq::AgentBuilder::new())
         .timeout_connect(std::time::Duration::from_secs(5))
         .timeout_read(std::time::Duration::from_secs(10))
         .build();

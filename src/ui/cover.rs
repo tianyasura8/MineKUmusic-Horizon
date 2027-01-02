@@ -370,7 +370,7 @@ fn id_to_name(id: &Identifier) -> Option<String> {
 }
 
 fn download_and_decode(url: &str) -> LoadState {
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::sources::http::with_platform_tls(ureq::AgentBuilder::new())
         .redirects(4)
         .timeout_connect(std::time::Duration::from_secs(6))
         .timeout_read(std::time::Duration::from_secs(10))

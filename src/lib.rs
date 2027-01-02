@@ -776,6 +776,29 @@ impl Hooks for MineKumusicMod {
         }
     }
 
+    fn client_chat(&self, host: &mut dyn ClientHost, event: &mut mod_api::ClientChatEvent<'_>) -> Flow {
+        // Chat-box entry: typing `music` / `音乐` (with or without the leading slash) opens the
+        // player UI instead of sending the line. Only bare words are intercepted, so
+        // `/music search <keyword>` and the other subcommands keep going to the command hook.
+        let text = event.message.trim();
+        let bare = !text.contains(char::is_whitespace);
+        if bare
+            && (text.eq_ignore_ascii_case("music")
+                || text.eq_ignore_ascii_case("/music")
+                || text.eq_ignore_ascii_case("minekumusic")
+                || text.eq_ignore_ascii_case("/minekumusic")
+                || text == "音乐")
+        {
+            if host.mod_screen() == Some(MOD_ID) {
+                host.mod_screen_close(MOD_ID);
+            } else {
+                let _ = host.mod_screen_open(MOD_ID);
+            }
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn client_tick_pre(&self, host: &mut dyn ClientHost, _event: &mut ClientTickPreEvent) {
         self.handle_tick(host);
     }
@@ -917,6 +940,10 @@ impl Hooks for MineKumusicMod {
         if !self.is_our_screen(host) {
             return;
         }
+        // Upstream's `GuiGraphics.blurBeforeThisStratum` (`Screen.extractBlurredBackground`): everything
+        // drawn so far this frame becomes the blurred backdrop (vanilla menu blur, radius from the
+        // player's `menuBackgroundBlurriness` option), and the music UI is drawn sharp on top of it.
+        event.draw.blur_behind();
         let now_ms = network::protocol::monotonic_ms();
         let mut guard = self.core.lock_main();
         let pool = &self.core.pool;

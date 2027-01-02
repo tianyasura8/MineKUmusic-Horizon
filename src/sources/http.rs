@@ -135,6 +135,23 @@ pub trait HttpTransport: Send + Sync {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse>;
 }
 
+
+/// Build an `ureq::AgentBuilder` with a platform TLS connector when needed.
+/// On Windows `ureq` is built with `native-tls` (SChannel) instead of `rustls`/`ring`.
+pub fn with_platform_tls(builder: ureq::AgentBuilder) -> ureq::AgentBuilder {
+    #[cfg(windows)]
+    {
+        match native_tls::TlsConnector::new() {
+            Ok(connector) => builder.tls_connector(std::sync::Arc::new(connector)),
+            Err(_) => builder,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        builder
+    }
+}
+
 /// 生产环境 ureq 传输层。所有方法必须在后台工作线程执行（内部为同步阻塞 socket）。
 pub struct UreqTransport {
     agent: ureq::Agent,
@@ -149,7 +166,7 @@ impl Default for UreqTransport {
 impl UreqTransport {
     pub fn new() -> Self {
         // redirects(0)：所有重定向由 SourceHttp/AuthHttp 手动校验 Location、更新 Cookie 后发起，避免隐式跨域跳转携带凭证。
-        let agent = ureq::AgentBuilder::new().redirects(0).timeout_connect(std::time::Duration::from_secs(8)).timeout_read(std::time::Duration::from_secs(15)).build();
+        let agent = with_platform_tls(ureq::AgentBuilder::new()).redirects(0).timeout_connect(std::time::Duration::from_secs(8)).timeout_read(std::time::Duration::from_secs(15)).build();
         Self { agent }
     }
 }
